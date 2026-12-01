@@ -944,6 +944,24 @@ static void editor_key(char c) {
  * model fs.h commits to: one cwd, shared by the shell, the Assistant and
  * ring-3 programs. Files showing a different "here" than `pwd` would be a
  * lie. Every key reloads from fs_cwd(), so the view can't drift from it.
+ *
+ * ─── And it writes now ───
+ *
+ * This was a viewer, on a machine whose headline promise is that what you
+ * make survives a power cut. You could look at files and you could not make
+ * one. The shell could — `touch`, `mkdir`, `rm` — so the capability was there
+ * the whole time and the window simply did not offer it, which is the worst
+ * kind of missing feature: the one that makes the app look like a mock-up of
+ * itself.
+ *
+ * Four actions, on the four letters they are named after: n new file, f new
+ * folder, r rename, d delete. Each one runs through the same small machine —
+ * arm, name or confirm, commit, report — so there is one path for "it worked"
+ * and one for "here is exactly why it did not", and no action anywhere that
+ * fails in silence. Every commit ends in fs_sync() and the bar says which of
+ * the two things actually happened: it reached the disk, or there is no disk
+ * and this will not survive a reboot. The second sentence is the one an
+ * honest machine has to be willing to say.
  */
 enum { FL_UP = 0, FL_DIR = 1, FL_FILE = 2 };   /* also the sort rank */
 
@@ -956,11 +974,25 @@ enum { FL_UP = 0, FL_DIR = 1, FL_FILE = 2 };   /* also the sort rank */
 #define FL_GLYPH  14u    /* glyph box width        */
 #define FL_GAP    10u    /* glyph box -> name      */
 #define FL_TEXT   (FL_INSET + FL_GLYPH + FL_GAP)
+#define FL_SIZE_GAP 16u  /* air between the longest name and the size column */
 
 #define FL_MAX 64
-static char    fl_names[FL_MAX][FS_PATH_MAX + 1];   /* full path — the editor needs it */
-static uint8_t fl_kind[FL_MAX];
-static int     fl_count, fl_sel, fl_top;   /* fl_top = first visible row (the scroll offset) */
+static char     fl_names[FL_MAX][FS_PATH_MAX + 1];   /* full path — the editor needs it */
+static uint8_t  fl_kind[FL_MAX];
+static uint32_t fl_meta[FL_MAX];           /* file: bytes.  folder: how many things are in it */
+static int      fl_count, fl_sel, fl_top;  /* fl_top = first visible row (the scroll offset) */
+static int      fl_total;                  /* children the folder really has, FL_MAX or not */
+static uint32_t fl_bytes;                  /* total size of the files in this folder */
+
+/* ─── The action machine ───
+ * BROWSE is the resting state. The other four each own the bar under the
+ * breadcrumb for exactly as long as they need it and then hand it back. */
+enum { FM_BROWSE = 0, FM_NEW_FILE, FM_NEW_DIR, FM_RENAME, FM_CONFIRM, FM_MSG };
+static int  fl_mode;
+static char fl_input[FS_NAME_MAX + 1];
+static int  fl_inlen;
+static char fl_msg[80];
+static int  fl_msg_bad;                    /* red bar: something refused */
 
 static int str_eq(const char *a, const char *b) {
     while (*a && *a == *b) { a++; b++; }
@@ -989,25 +1021,77 @@ static int entry_after(uint8_t ka, const char *pa, uint8_t kb, const char *pb) {
     return name_cmp(leaf_of(pa), leaf_of(pb)) > 0;
 }
 
+/* Bytes, in the shortest true form. Integer only, so the one decimal is
+ * computed rather than printed by a formatter we do not have: the remainder
+ * times ten over 1024. Dropped above 100 of a unit, where it is noise. */
+static int fmt_bytes(char *d, int at, int cap, uint32_t n) {
+    uint32_t K = 1024u, M = 1024u * 1024u;
+    uint32_t whole, frac; const char *unit;
+    if (n < K)      { at = num_app(d, at, cap, n); return str_app(d, at, cap, " B"); }
+    if (n < M)      { whole = n / K; frac = (n % K) * 10 / K; unit = " KB"; }
+    else            { whole = n / M; frac = (n % M) * 10 / M; unit = " MB"; }
+    at = num_app(d, at, cap, whole);
+    if (whole < 100 && frac) { at = str_app(d, at, cap, "."); at = num_app(d, at, cap, frac); }
+    return str_app(d, at, cap, unit);
+}
+
+/* What a row says on its right: a size for a file, a population for a folder.
+ * ".." gets nothing — it is a direction, not a thing. */
+static void fl_meta_str(int i, char *b, int cap) {
+    b[0] = 0;
+    if (i < 0 || i >= fl_count) return;
+    if (fl_kind[i] == FL_FILE) { fmt_bytes(b, 0, cap, fl_meta[i]); return; }
+    if (fl_kind[i] == FL_DIR) {
+        if (fl_meta[i] == 0) { str_app(b, 0, cap, "empty"); return; }
+        int k = num_app(b, 0, cap, fl_meta[i]);
+        str_app(b, k, cap, fl_meta[i] == 1 ? " item" : " items");
+    }
+}
+
+/* Trim a mono string to the pixels it is allowed, ending in ".." so a cut
+ * name admits it was cut. The advance is fixed, so this is a character count
+ * and not a measuring loop. */
+static void fl_fit(char *d, int cap, const char *s, uint32_t avail) {
+    uint32_t cells = (GW > 0) ? avail / GW : 0;
+    int len = str_len(s);
+    if (cells == 0 || cap < 2) { d[0] = 0; return; }
+    if ((uint32_t)len <= cells) { str_copy(d, s, cap); return; }
+    if (cells < 4) { d[0] = 0; return; }
+    int keep = (int)cells - 2, i = 0;
+    for (; i < keep && i < cap - 3; i++) d[i] = s[i];
+    d[i++] = '.'; d[i++] = '.'; d[i] = 0;
+}
+
 /* Load the cwd's children. If `want` (a full path) turns up in the list the
  * cursor parks on it — coming back up from a folder should land you on that
- * folder, not scrolled back to the top. Otherwise the cursor takes the first
- * real row, skipping ".." so Enter never just bounces you back out. */
+ * folder, not scrolled back to the top; a freshly created file gets the same
+ * treatment, so what you just made is what is selected. Otherwise the cursor
+ * takes the first real row, skipping ".." so Enter never just bounces you
+ * back out. */
 static void files_load_at(const char *want) {
-    fl_count = 0; fl_sel = 0; fl_top = 0;
+    fl_count = 0; fl_sel = 0; fl_top = 0; fl_total = 0; fl_bytes = 0;
     fs_node *dir = fs_cwd();
 
     /* Off the root, "up" is a real place you can go, so it gets a real row. */
     if (dir != fs_root() && dir->parent) {
         if (fs_path(dir->parent, fl_names[fl_count], FS_PATH_MAX + 1)) {
-            fl_kind[fl_count] = FL_UP; fl_count++;
+            fl_kind[fl_count] = FL_UP; fl_meta[fl_count] = 0; fl_count++;
         }
     }
-    for (fs_node *n = fs_first_in(dir); n && fl_count < FL_MAX; n = fs_next_in(dir, n)) {
+    for (fs_node *n = fs_first_in(dir); n; n = fs_next_in(dir, n)) {
+        fl_total++;
+        if (n->kind == FS_FILE) fl_bytes += n->size;
+        if (fl_count >= FL_MAX) continue;      /* keep counting: the header says so */
         /* fs_path returns 0 only if the path can't fit, which fs.c refuses
          * to create in the first place - skip rather than show a blank row. */
         if (fs_path(n, fl_names[fl_count], FS_PATH_MAX + 1) == 0) continue;
-        fl_kind[fl_count] = (n->kind == FS_DIR) ? FL_DIR : FL_FILE;
+        if (n->kind == FS_DIR) {
+            uint32_t k = 0;
+            for (fs_node *c = fs_first_in(n); c; c = fs_next_in(n, c)) k++;
+            fl_kind[fl_count] = FL_DIR; fl_meta[fl_count] = k;
+        } else {
+            fl_kind[fl_count] = FL_FILE; fl_meta[fl_count] = n->size;
+        }
         fl_count++;
     }
 
@@ -1015,15 +1099,17 @@ static void files_load_at(const char *want) {
      * so the O(n^2) is cheaper than the string compares a path walk does. */
     for (int i = 1; i < fl_count; i++) {
         char key[FS_PATH_MAX + 1]; str_copy(key, fl_names[i], FS_PATH_MAX + 1);
-        uint8_t kk = fl_kind[i];
+        uint8_t kk = fl_kind[i]; uint32_t km = fl_meta[i];
         int j = i - 1;
         while (j >= 0 && entry_after(fl_kind[j], fl_names[j], kk, key)) {
             str_copy(fl_names[j + 1], fl_names[j], FS_PATH_MAX + 1);
             fl_kind[j + 1] = fl_kind[j];
+            fl_meta[j + 1] = fl_meta[j];
             j--;
         }
         str_copy(fl_names[j + 1], key, FS_PATH_MAX + 1);
         fl_kind[j + 1] = kk;
+        fl_meta[j + 1] = km;
     }
 
     if (fl_count > 1 && fl_kind[0] == FL_UP) fl_sel = 1;
@@ -1077,6 +1163,33 @@ static void files_draw_crumb(uint32_t bx, uint32_t by) {
     }
 }
 
+/* The right of the header line: how much is here. A folder with a number on
+ * it is a place; a folder with nothing on it is a mystery. It is also where
+ * the one lie this window could still tell gets told truthfully — the view
+ * holds FL_MAX rows, so a bigger folder says "64 of 71 shown" rather than
+ * quietly dropping the rest. */
+static void files_draw_summary(uint32_t by) {
+    char b[80]; int k = 0;
+    if (fl_total > FL_MAX) {
+        k = num_app(b, k, (int)sizeof(b), (uint64_t)FL_MAX);
+        k = str_app(b, k, (int)sizeof(b), " of ");
+        k = num_app(b, k, (int)sizeof(b), (uint64_t)fl_total);
+        k = str_app(b, k, (int)sizeof(b), " shown");
+    } else if (fl_total == 0) {
+        k = str_app(b, k, (int)sizeof(b), "empty folder");
+    } else {
+        k = num_app(b, k, (int)sizeof(b), (uint64_t)fl_total);
+        k = str_app(b, k, (int)sizeof(b), fl_total == 1 ? " item" : " items");
+    }
+    if (fl_bytes) {
+        k = str_app(b, k, (int)sizeof(b), "   ");
+        k = fmt_bytes(b, k, (int)sizeof(b), fl_bytes);
+    }
+    (void)k;
+    uint32_t w = af_text_width(b, AF_REG13);
+    if (cw > w) af_draw(cx + cw - w, by, b, (fl_total > FL_MAX) ? AC_TEAL : AC_MUTED, AF_REG13);
+}
+
 /* The kind glyph. gx is the left of the 14px box, gcy the row's optical
  * centre — every glyph is built outward from that one point so they all
  * sit on a shared axis. A folder is a filled tab-and-body; a file is a
@@ -1124,6 +1237,9 @@ static void files_ensure_visible(int vis) {
     if (fl_top < 0)      fl_top = 0;
 }
 
+/* Is the action bar up, and therefore eating a row at the top of the list? */
+static int fl_bar_up(void) { return fl_mode != FM_BROWSE; }
+
 /* Row geometry, worked out once and used by BOTH the painter and the hit
  * test. Two copies of a layout are two layouts, and the one the mouse
  * believes would be the one nobody looks at. Returns the number of visible
@@ -1132,6 +1248,7 @@ static void files_ensure_visible(int vis) {
 static int files_rows(uint32_t *top, uint32_t *rh, uint32_t *rw) {
     uint32_t h   = GH + 5;                         /* line height + 5px of air */
     uint32_t t   = cy + 32;
+    if (fl_bar_up()) t += h;                       /* the action bar sits above the rows */
     uint32_t fy   = cy + ch - (uint32_t)af_line_height(AF_REG13);
     uint32_t foot = fy - 8;                        /* the footer's rule */
     int vis = (foot > t) ? (int)((foot - t) / h) : 0;
@@ -1155,23 +1272,85 @@ static int files_row_at(int mx, int my) {
     return (i < fl_count) ? i : -1;
 }
 
+/* ─── The action bar ───
+ *
+ * One strip under the breadcrumb that the current action owns: a label saying
+ * what is about to happen, the name you are typing with a caret in it, and on
+ * the right the two keys that end it. It is up here rather than down in the
+ * footer because this is where the question is — the breadcrumb says where you
+ * are and the bar says what you are doing to it, one under the other.
+ *
+ * The edge colour carries the register. Accent for a thing you are building,
+ * red for a thing that is about to be destroyed or that just refused. Nothing
+ * else in the app is red, so red here means exactly one thing. */
+static void files_draw_bar(uint32_t by, uint32_t rh) {
+    const char *label = "", *keys = "Enter confirms   Esc cancels";
+    uint32_t edge = settings_accent();
+    switch (fl_mode) {
+        case FM_NEW_FILE: label = "New file";   keys = "Enter creates   Esc cancels"; break;
+        case FM_NEW_DIR:  label = "New folder"; keys = "Enter creates   Esc cancels"; break;
+        case FM_RENAME:   label = "Rename to";  keys = "Enter renames   Esc cancels"; break;
+        case FM_CONFIRM:  label = fl_msg; keys = "Enter deletes   Esc cancels"; edge = AC_RED; break;
+        case FM_MSG:      label = fl_msg; keys = "any key dismisses";
+                          edge = fl_msg_bad ? AC_RED : AC_TEAL; break;
+        default: return;
+    }
+    fb_rect_x(cx, by, cw, rh, AC_PANEL);
+    fb_rect_x(cx, by, 2, rh, edge);
+
+    uint32_t lh = (uint32_t)af_line_height(AF_REG13);
+    uint32_t ly = by + (rh - lh) / 2;
+    uint32_t x  = cx + FL_INSET;
+    uint32_t lw = af_text_width(label, AF_REG13);
+    af_draw(x, ly, label, (fl_mode == FM_MSG || fl_mode == FM_CONFIRM) ? edge : AC_MUTED, AF_REG13);
+
+    /* The name being typed, in the document face, with the caret after it —
+     * it is text you are entering, not chrome, and it should look like it. */
+    if (fl_mode == FM_NEW_FILE || fl_mode == FM_NEW_DIR || fl_mode == FM_RENAME) {
+        uint32_t tx = x + lw + 14;
+        uint32_t ty = by + (rh - GH) / 2;
+        char shown[FS_NAME_MAX + 1];
+        uint32_t room = (cx + cw > tx + 220) ? cx + cw - tx - 220 : 0;
+        fl_fit(shown, (int)sizeof(shown), fl_input, room);
+        af_draw(tx, ty, shown, AC_WHITE, AF_MONO);
+        fb_rect_x(tx + af_text_width(shown, AF_MONO), ty, 2, GH, settings_accent());
+    }
+
+    uint32_t kw = af_text_width(keys, AF_REG13);
+    if (cw > kw + FL_INSET * 2) af_draw(cx + cw - kw - FL_INSET, ly, keys, AC_MUTED, AF_REG13);
+}
+
 static void files_draw(void) {
     fb_rect_x(cx, cy, cw, ch, AC_TERM_BG);
 
-    /* Header: where you are, and nothing else. */
+    /* Header: where you are on the left, how much is here on the right. */
     files_draw_crumb(cx, cy);
+    files_draw_summary(cy);
     fb_rect_x(cx, cy + 24, cw, 1, AC_BORDER);
 
     /* Footer: the keys. These sit at the foot rather than beside the
-     * breadcrumb because up there a 39-character hint out-shouted the one
-     * short string the row exists to say. Same rule as the header, so the
-     * content is framed top and bottom by the same 1px line. */
-    const char *hint = "Enter opens   Backspace up   Esc closes";
+     * breadcrumb because up there a long hint out-shouted the one short
+     * string the row exists to say. Same rule as the header, so the content
+     * is framed top and bottom by the same 1px line.
+     *
+     * Two groups: what you can DO on the left, how you MOVE on the right.
+     * They degrade in that order too — the navigation keys are the ones a
+     * person can guess, so they are the ones a narrow window drops. */
+    const char *acts = "n new file   f new folder   r rename   d delete";
+    const char *nav  = "Enter opens   Backspace up   Esc closes";
     uint32_t fy   = cy + ch - (uint32_t)af_line_height(AF_REG13);
     uint32_t foot = fy - 8;                        /* the footer's rule */
     fb_rect_x(cx, foot, cw, 1, AC_BORDER);
-    uint32_t hw = af_text_width(hint, AF_REG13);
-    if (cw > hw) af_draw(cx + cw - hw, fy, hint, AC_MUTED, AF_REG13);
+    uint32_t aw = af_text_width(acts, AF_REG13);
+    uint32_t nw = af_text_width(nav,  AF_REG13);
+    if (aw + 24 + nw <= cw) {
+        af_draw(cx, fy, acts, AC_MUTED, AF_REG13);
+        af_draw(cx + cw - nw, fy, nav, AC_MUTED, AF_REG13);
+    } else if (aw <= cw) {
+        af_draw(cx, fy, acts, AC_MUTED, AF_REG13);
+    } else if (nw <= cw) {
+        af_draw(cx + cw - nw, fy, nav, AC_MUTED, AF_REG13);
+    }
 
     /* The row derives from the font rather than a guess, so the rhythm
      * follows if the face ever changes: line height plus 5px of air, with
@@ -1183,6 +1362,8 @@ static void files_draw(void) {
     int vis = files_rows(&top, &rh, &rw);
     files_ensure_visible(vis);
     int over = (fl_count > vis);
+
+    if (fl_bar_up()) files_draw_bar(top - rh, rh);
 
     for (int k = 0; k < vis; k++) {
         int i = fl_top + k;
@@ -1196,17 +1377,49 @@ static void files_draw(void) {
         files_row_glyph(fl_kind[i], cx + FL_INSET, ry + rh / 2, sel);
 
         uint32_t tx = cx + FL_TEXT, ty = ry + (rh - GH) / 2;
+
+        /* The size column first: it is fixed to the right edge, and the name
+         * is given whatever is left. A name that would reach it is trimmed,
+         * so the two never overlap however long the name is. */
+        char meta[24]; fl_meta_str(i, meta, (int)sizeof(meta));
+        uint32_t mw = meta[0] ? af_text_width(meta, AF_REG13) : 0;
+        if (mw && rw > FL_TEXT + mw + FL_INSET + FL_SIZE_GAP)
+            af_draw(cx + rw - mw - FL_INSET, ry + (rh - (uint32_t)af_line_height(AF_REG13)) / 2,
+                    meta, sel ? AC_MUTED : AC_BORDER, AF_REG13);
+
+        uint32_t room = cx + rw - tx;
+        uint32_t used = (mw ? mw + FL_INSET + FL_SIZE_GAP : FL_INSET);
+        room = (room > used) ? room - used : 0;
+
         const char *nm = leaf_of(fl_names[i]);
+        char shown[FS_PATH_MAX + 1];
         if (fl_kind[i] == FL_UP) {
             af_draw(tx, ty, "..", sel ? AC_WHITE : AC_MUTED, AF_MONO);
         } else if (fl_kind[i] == FL_DIR) {
             /* The trailing '/' says "this opens into something" before the
              * colour or the glyph has to. Teal holds through selection —
-             * the accent bar carries that, so colour is free to mean kind. */
-            af_draw(tx, ty, nm, AC_TEAL, AF_MONO);
-            af_draw(tx + af_text_width(nm, AF_MONO), ty, "/", AC_TEAL, AF_MONO);
+             * the accent bar carries that, so colour is free to mean kind.
+             * The slash is part of what has to fit, hence the one cell. */
+            fl_fit(shown, (int)sizeof(shown), nm, (room > GW) ? room - GW : 0);
+            af_draw(tx, ty, shown, AC_TEAL, AF_MONO);
+            af_draw(tx + af_text_width(shown, AF_MONO), ty, "/", AC_TEAL, AF_MONO);
         } else {
-            af_draw(tx, ty, nm, sel ? AC_WHITE : AC_MUTED, AF_MONO);
+            fl_fit(shown, (int)sizeof(shown), nm, room);
+            af_draw(tx, ty, shown, sel ? AC_WHITE : AC_MUTED, AF_MONO);
+        }
+    }
+
+    /* Nothing here. An empty folder used to be a blank rectangle, which looks
+     * identical to a window that failed to load — and it is also the exact
+     * moment a person most needs to know that this window can MAKE something.
+     * So it says both, centred in the space it has, quietly. */
+    if (fl_total == 0) {
+        uint32_t ly = (uint32_t)af_line_height(AF_REG16);
+        uint32_t mid = top + ((uint32_t)vis * rh) / 2;
+        if (mid > ly + 14 && mid + ly < foot) {
+            af_draw_center(cx + rw / 2, mid - ly - 7, "Nothing here yet", AC_MUTED, AF_REG16);
+            af_draw_center(cx + rw / 2, mid + 7, "Press n for a new file, f for a new folder",
+                           AC_BORDER, AF_REG13);
         }
     }
 
@@ -1228,11 +1441,158 @@ static void files_up(void) {
     files_draw();
 }
 
+/* ─── Saying what happened ───
+ * Every action ends in one of these. A refusal names the reason; a success
+ * names where the bytes went, which on a machine with no disk attached is not
+ * the same sentence as "saved". */
+static void files_say(const char *m, int bad) {
+    str_copy(fl_msg, m, (int)sizeof(fl_msg));
+    fl_msg_bad = bad;
+    fl_mode = FM_MSG;
+}
+static void files_say_synced(const char *did) {
+    char b[80]; int k = 0;
+    k = str_app(b, k, (int)sizeof(b), did);
+    if (fs_sync() == 0) k = str_app(b, k, (int)sizeof(b), " - saved to disk");
+    /* "will not survive a reboot" was wrong for half the actions it reported:
+     * for a DELETE what does not survive is the deletion, and the file comes
+     * back. The sentence is about the CHANGE, so it has to be worded that
+     * way to be true in both directions. */
+    else                k = str_app(b, k, (int)sizeof(b), " - no disk attached, this change is lost at reboot");
+    (void)k;
+    files_say(b, 0);
+}
+
+/* Start an action. Rename seeds the box with the current name, because the
+ * common rename is a small edit to what is already there. */
+static void files_begin(int mode) {
+    if (fl_count <= 0 && mode == FM_RENAME) return;
+    fl_input[0] = 0; fl_inlen = 0;
+    if (mode == FM_RENAME) {
+        if (fl_kind[fl_sel] == FL_UP) { files_say("\"..\" is not a file you can rename", 1); files_draw(); return; }
+        str_copy(fl_input, leaf_of(fl_names[fl_sel]), (int)sizeof(fl_input));
+        fl_inlen = str_len(fl_input);
+    }
+    fl_mode = mode;
+    files_draw();
+}
+
+/* Arm a delete. The confirm text names the thing, because "are you sure?" is
+ * not a question anybody can answer. */
+static void files_begin_delete(void) {
+    if (fl_count <= 0) return;
+    if (fl_kind[fl_sel] == FL_UP) { files_say("\"..\" is not a file you can delete", 1); files_draw(); return; }
+    char b[80]; int k = 0;
+    k = str_app(b, k, (int)sizeof(b), "Delete ");
+    k = str_app(b, k, (int)sizeof(b), leaf_of(fl_names[fl_sel]));
+    k = str_app(b, k, (int)sizeof(b), (fl_kind[fl_sel] == FL_DIR) ? " and keep nothing?" : "?");
+    (void)k;
+    str_copy(fl_msg, b, (int)sizeof(fl_msg));
+    fl_msg_bad = 1;
+    fl_mode = FM_CONFIRM;
+    files_draw();
+}
+
+static void files_do_delete(void) {
+    char path[FS_PATH_MAX + 1];
+    str_copy(path, fl_names[fl_sel], sizeof(path));
+    int was = fl_sel;
+    fs_node *n = fs_find(path);
+    if (n && n->kind == FS_DIR && fs_first_in(n)) {
+        files_say("that folder is not empty - empty it first", 1);
+        files_draw(); return;
+    }
+    if (fs_unlink(path) != 0) { files_say("could not delete that", 1); files_draw(); return; }
+    files_load();
+    if (was >= fl_count) was = fl_count - 1;
+    if (was >= 0) fl_sel = was;
+    char b[80]; int k = 0;
+    k = str_app(b, k, (int)sizeof(b), "Deleted ");
+    k = str_app(b, k, (int)sizeof(b), leaf_of(path));
+    (void)k;
+    files_say_synced(b);
+    files_draw();
+}
+
+/* Commit a typed name. Every refusal below is a real one the filesystem can
+ * hand back, and each gets its own sentence — "could not do that" four times
+ * over teaches nobody anything. */
+static void files_commit(void) {
+    int mode = fl_mode;
+    if (fl_inlen == 0) { fl_mode = FM_BROWSE; files_draw(); return; }
+
+    char path[FS_PATH_MAX + 1];
+    abs_path_of(fl_input, path, sizeof(path));
+    if (path[0] == 0) { files_say("that name does not resolve to anywhere", 1); files_draw(); return; }
+
+    if (mode == FM_RENAME) {
+        char from[FS_PATH_MAX + 1];
+        str_copy(from, fl_names[fl_sel], sizeof(from));
+        if (str_eq(from, path)) { fl_mode = FM_BROWSE; files_draw(); return; }
+        if (fs_find(path)) { files_say("that name is already taken", 1); files_draw(); return; }
+        fs_node *src = fs_find(from);
+        if (!src) { files_say("that file is gone", 1); files_draw(); return; }
+        /* fs.h has no rename, and fs.c is not mine to add one to. A FILE can
+         * be renamed honestly with what is here — copy the bytes to the new
+         * name, then unlink the old — and a FOLDER cannot, because moving one
+         * means moving everything under it. So the folder case says so in
+         * those words instead of doing three quarters of the job. */
+        if (src->kind == FS_DIR) {
+            files_say("renaming a folder needs fs_rename, which is not built yet", 1);
+            files_draw(); return;
+        }
+        if (fs_write(path, src->data, src->size) != 0) {
+            files_say("could not write the new name", 1); files_draw(); return;
+        }
+        if (fs_unlink(from) != 0) {
+            files_say("copied to the new name, but the old one would not delete", 1);
+            files_draw(); return;
+        }
+        files_load_at(path);
+        files_say_synced("Renamed");
+        files_draw(); return;
+    }
+
+    if (fs_find(path)) { files_say("that name is already taken", 1); files_draw(); return; }
+    uint32_t kind = (mode == FM_NEW_DIR) ? FS_DIR : FS_FILE;
+    if (!fs_create(path, kind)) {
+        files_say("could not create that - check the name and the folder above it", 1);
+        files_draw(); return;
+    }
+    files_load_at(path);
+    files_say_synced((kind == FS_DIR) ? "Folder created" : "File created");
+    files_draw();
+}
+
 static void files_key(char c) {
+    /* A report is cleared by whatever you press next, and that key still does
+     * its job — a message you have to dismiss before you can work is a message
+     * that trains people to dismiss messages. */
+    if (fl_mode == FM_MSG) { fl_mode = FM_BROWSE; fl_msg[0] = 0; }
+
+    if (fl_mode == FM_CONFIRM) {
+        if (c == '\n') { files_do_delete(); return; }
+        fl_mode = FM_BROWSE; files_draw(); return;   /* anything else means no */
+    }
+
+    if (fl_mode != FM_BROWSE) {                      /* a name is being typed */
+        if (c == 27)   { fl_mode = FM_BROWSE; files_draw(); return; }
+        if (c == '\n') { files_commit(); return; }
+        if (c == '\b') { if (fl_inlen > 0) fl_input[--fl_inlen] = 0; files_draw(); return; }
+        if (c >= 32 && c <= 126 && fl_inlen < FS_NAME_MAX) {
+            fl_input[fl_inlen++] = c; fl_input[fl_inlen] = 0;
+        }
+        files_draw(); return;
+    }
+
     if (c == 27) { wm_close(); return; }
     if (c == (char)KEY_UP)   { if (fl_sel > 0)             fl_sel--; files_draw(); return; }
     if (c == (char)KEY_DOWN) { if (fl_sel < fl_count - 1)  fl_sel++; files_draw(); return; }
     if (c == '\b') { files_up(); return; }
+    if (c == 'n' || c == 'N') { files_begin(FM_NEW_FILE); return; }
+    if (c == 'f' || c == 'F') { files_begin(FM_NEW_DIR);  return; }
+    if (c == 'r' || c == 'R') { files_begin(FM_RENAME);   return; }
+    if (c == 'd' || c == 'D') { files_begin_delete();     return; }
     if (c == '\n' && fl_count > 0) {
         if (fl_kind[fl_sel] == FL_UP) { files_up(); return; }
         char nm[FS_PATH_MAX + 1]; str_copy(nm, fl_names[fl_sel], sizeof(nm));
@@ -1243,7 +1603,9 @@ static void files_key(char c) {
             return;
         }
         wm_open_editor(nm);
+        return;
     }
+    files_draw();
 }
 
 /* A click selects; a click on the row that is ALREADY selected opens it.
@@ -1252,6 +1614,10 @@ static void files_key(char c) {
  * then-confirm is the same two steps arrowing down and pressing Enter takes,
  * done with the pointer, and it can never open the wrong thing by accident. */
 static void files_click(int mx, int my) {
+    /* With the action bar up the list is not what the window is for. A click
+     * puts the bar away rather than doing something to a row you cannot see
+     * yourself aiming at. */
+    if (fl_mode != FM_BROWSE) { fl_mode = FM_BROWSE; fl_msg[0] = 0; files_draw(); return; }
     int i = files_row_at(mx, my);
     if (i < 0) return;
     if (i != fl_sel) { fl_sel = i; files_draw(); return; }
