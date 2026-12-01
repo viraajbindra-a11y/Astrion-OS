@@ -42,6 +42,7 @@
 #include "ata.h"
 #include "pci.h"
 #include "e1000.h"
+#include "net.h"
 #include "task.h"
 
 /* ─── COM1 UART ───
@@ -1380,6 +1381,17 @@ void kernel_mb2_main(uint32_t magic, uint64_t info_ptr) {
                             "mouse_invalidate_rect - stale-cache bugs are back\n");
             }
         }
+
+        /* Answer the network's questions.
+         *
+         * This is the only reason a machine on a real LAN keeps an address.
+         * Every router forgets our MAC after a few minutes and re-broadcasts
+         * "who has 10.0.2.15?"; nobody in this kernel is waiting for that
+         * frame, so if the idle loop does not drain the ring and answer, the
+         * question goes unanswered and we drop off the network — with ping and
+         * DNS failing afterwards for no reason visible from inside. Cheap and
+         * silent with no card, no traffic, or no address. See src/net.c. */
+        net_service();
 
         /* Give background tasks (clock, spawned tickers, …) a slice. */
         task_yield();

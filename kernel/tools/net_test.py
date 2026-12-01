@@ -43,7 +43,7 @@ the kernel has to say so rather than printing a plausible MAC anyway.
 
     python3 net_test.py <iso> <tag> [outdir]
 """
-import os, re, struct, subprocess, sys, time
+import os, re, socket, struct, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from drag_test import Qmp, wait_for_boot, QEMU_GUARD
@@ -229,6 +229,139 @@ def boot_and_probe(iso, tag, out):
     with open(serial, "rb") as fh:
         blob = fh.read()
     return blob.decode(errors="replace"), blob[start:end].decode(errors="replace"), pcap, serial
+
+
+def free_udp_port():
+    """A port nothing is listening on right now.
+
+    Bind-then-close, which is racy in principle and fine here: the window is
+    microseconds and the alternative is a hardcoded port that collides with the
+    previous run of this very test when QEMU has not finished exiting.
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def boot_and_be_asked(iso, tag, out):
+    """Boot, take a DHCP lease, then ASK THE GUEST WHO IT IS from outside it.
+
+    WHY THIS NEEDS ITS OWN BOOT AND ITS OWN TOPOLOGY
+    ------------------------------------------------
+    Everything in boot_and_probe() is Astrion asking questions. This is the
+    other direction, and it is the one that decides whether a machine stays on
+    a network at all: a router that wants to deliver a packet to us has to know
+    our MAC, the only way it can learn one is to broadcast "who has 10.0.2.15?"
+    and be told, and its memory of the answer expires in minutes. A host that
+    does not answer drops off the network a few minutes in, with ping and DNS
+    failing afterwards for no reason visible from inside the guest.
+
+    QEMU's user-mode networking CANNOT test this. slirp learns the guest's MAC
+    from the frames the guest sends and never has to ask, so no ARP request for
+    the guest's address ever crosses the wire no matter how long the test runs.
+    That is exactly why the responder was missing for so long: there was no
+    network in the loop that would have noticed.
+
+    So this run builds a wire with a THIRD party on it. A QEMU hub joins three
+    netdevs — the e1000, slirp (so DHCP still hands out a real lease), and a
+    `dgram` netdev that is simply a UDP socket this script owns. Writing an
+    Ethernet frame to that socket puts it on the virtual wire, byte for byte,
+    from outside the guest. That is a real ARP request from a machine Astrion
+    has never heard of, which is the thing a router does.
+
+    Separate boot rather than changing the topology of boot_and_probe(): the
+    DHCP/ping/DNS joins over there have been proven against a plain `user`
+    netdev, and a hub in front of them would make a failure there mean two
+    things at once.
+    """
+    sock = f"/tmp/qmp-arp-{tag}.sock"
+    serial = os.path.join(out, f"net-{tag}-arp-serial.log")
+    pcap = os.path.join(out, f"net-{tag}-arp.pcap")
+    for p in (sock, serial, pcap):
+        if os.path.exists(p):
+            os.remove(p)
+
+    # Ours binds first and keeps the port; QEMU's is probed and handed over.
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx.bind(("127.0.0.1", 0))
+    my_port = rx.getsockname()[1]
+    qemu_port = free_udp_port()
+
+    qemu = subprocess.Popen([
+        "qemu-system-x86_64", "-cdrom", iso, "-m", "512", "-display", "none",
+        *QEMU_GUARD,
+        "-serial", f"file:{serial}", "-qmp", f"unix:{sock},server,nowait",
+        # hub 1 is the wire. Three things are plugged into it.
+        "-netdev", os.environ.get("NET_TEST_NETDEV", "user,id=n0"),
+        "-netdev", "hubport,id=hp_slirp,hubid=1,netdev=n0",
+        "-netdev", "hubport,id=hp_card,hubid=1",
+        "-netdev", f"dgram,id=inject,local.type=inet,local.host=127.0.0.1,"
+                   f"local.port={qemu_port},remote.type=inet,"
+                   f"remote.host=127.0.0.1,remote.port={my_port}",
+        "-netdev", "hubport,id=hp_inject,hubid=1,netdev=inject",
+        "-device", "e1000,netdev=hp_card",
+        "-object", f"filter-dump,id=d0,netdev=hp_card,file={pcap}",
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # A MAC that is nothing on this wire. Locally-administered (bit 1 of the
+    # first octet) so it cannot collide with a real vendor address, and it is
+    # deliberately NOT QEMU's 52:54:... prefix: if the guest answered some
+    # other machine's question, this is what would be in the reply.
+    stranger_mac = bytes.fromhex("0ab1c2d3e4f5")
+    stranger_ip = (10, 0, 2, 99)
+
+    def arp_request_for(ip_tuple):
+        f = b"\xff" * 6 + stranger_mac + b"\x08\x06"
+        f += struct.pack(">HHBBH", 1, 0x0800, 6, 4, 1)
+        f += stranger_mac + bytes(stranger_ip)
+        f += b"\x00" * 6 + bytes(ip_tuple)
+        return f + b"\x00" * (60 - len(f))
+
+    leased, counter_text = None, ""
+    try:
+        q = Qmp(sock)
+        wait_for_boot(serial)
+        start = os.path.getsize(serial)
+        q.type_text("net dhcp\n")
+        time.sleep(5.0)
+        with open(serial, "rb") as fh:
+            fh.seek(start)
+            shell = fh.read().decode(errors="replace")
+        m = re.search(r"this machine is (\d+)\.(\d+)\.(\d+)\.(\d+)", shell)
+        if m:
+            leased = tuple(int(g) for g in m.groups())
+            frame = arp_request_for(leased)
+            # Three times, spaced. The kernel answers from its idle loop, which
+            # runs at roughly the PIT's 100 Hz, so one request is already
+            # plenty — three is so that a single dropped frame cannot be the
+            # difference between a pass and a fail.
+            for _ in range(3):
+                rx.sendto(frame, ("127.0.0.1", qemu_port))
+                time.sleep(0.4)
+            # ...and one for an address that is NOT ours, as the control. A
+            # kernel that answers everything is as broken as one that answers
+            # nothing: it tells the asker that somebody else's host is at our
+            # MAC, and that host's traffic starts arriving here.
+            rx.sendto(arp_request_for((10, 0, 2, 77)), ("127.0.0.1", qemu_port))
+            time.sleep(1.0)
+            # What the guest thinks happened, for comparison with the wire.
+            mark = os.path.getsize(serial)
+            q.type_text("net\n")
+            time.sleep(2.0)
+            with open(serial, "rb") as fh:
+                fh.seek(mark)
+                counter_text = fh.read().decode(errors="replace")
+        q.cmd("quit")
+    finally:
+        rx.close()
+        try:
+            qemu.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            qemu.kill()
+
+    return leased, counter_text, pcap, serial
 
 
 def boot_no_nic(iso, tag, out):
@@ -458,6 +591,85 @@ def main():
             # unresolvable, so it is worth saying that this path really ran.
             check(len(a_ips) >= 1,
                   "the compressed answer name was walked, not read as a label")
+
+    # ── ANSWERING ARP: the direction nothing used to test ──
+    #
+    # Separate boot, separate wire, separate pcap. See boot_and_be_asked().
+    # Everything above is Astrion asking; this is Astrion being asked, and it
+    # is what keeps a machine reachable once the router's cache expires.
+    print(f"[{tag}] --- being asked who we are, from outside the guest ---")
+    leased, counter, apcap, aserial = boot_and_be_asked(iso, f"{tag}", out)
+    check(bool(leased), "the ARP-responder boot took a DHCP lease to be asked about")
+
+    aframes = read_pcap(apcap) if os.path.exists(apcap) else []
+    print(f"[{tag}] capture: {len(aframes)} frame(s) on the hub")
+
+    if leased:
+        leased_s = ".".join(str(b) for b in leased)
+        STRANGER = "0a:b1:c2:d3:e4:f5"
+
+        # 1. The question really reached the card. Without this the next check
+        #    passing would be meaningless and the next check failing would be
+        #    blamed on the kernel instead of on the injector.
+        asked = [a for a in (arp(f) for f in aframes)
+                 if a and a[0] == 1 and a[4] == leased_s and a[1] == STRANGER]
+        check(bool(asked),
+              f"a stranger's ARP REQUEST for {leased_s} really crossed the wire")
+
+        # 2. THE ITEM. We answered it.
+        answered = [a for a in (arp(f) for f in aframes)
+                    if a and a[0] == 2 and a[2] == leased_s and a[1] == our_mac]
+        check(bool(answered),
+              f"Astrion ANSWERED it - an ARP REPLY for {leased_s} from "
+              f"{our_mac} is on the wire")
+
+        if answered:
+            # A reply is addressed to ONE machine. Broadcasting it makes every
+            # host on the segment cache an entry nobody asked for.
+            rframe = next(f for f in aframes
+                          if (lambda a: a and a[0] == 2 and a[2] == leased_s
+                              and a[1] == our_mac)(arp(f)))
+            dst = ":".join(f"{b:02x}" for b in rframe[0:6])
+            check(dst == STRANGER,
+                  f"the reply is unicast back to the asker ({dst})")
+            # sender/target SWAPPED. A reply that copied the request's fields
+            # straight through parses fine and tells the asker that its own
+            # address is at our MAC.
+            check(answered[0][3] == STRANGER,
+                  "its target hardware address is the asker, not us")
+            check(answered[0][4] == "10.0.2.99",
+                  "and its target protocol address is the asker's IP")
+            check(len(rframe) >= 60,
+                  f"the reply is padded to the Ethernet minimum ({len(rframe)} bytes)")
+
+        # 3. THE CONTROL, and it is the half that makes the check above mean
+        #    something. A kernel that answered every ARP request it saw would
+        #    pass check 2 and be worse than one that answered none: it would
+        #    tell the network that another machine's address is at our MAC and
+        #    start swallowing that machine's traffic.
+        wrong = [a for a in (arp(f) for f in aframes)
+                 if a and a[0] == 2 and a[1] == our_mac and a[2] != leased_s]
+        check(not wrong,
+              f"and it answered ONLY for its own address - no reply for "
+              f"10.0.2.77 (saw {[a[2] for a in wrong]})")
+
+        # 4. The guest's own account, joined to the wire. The counter is inside
+        #    the machine and the pcap is outside it; both have to say the same
+        #    thing or one of them is lying.
+        cm = re.search(r"arp answered:\s*(\d+)", counter)
+        check(bool(cm), "`net` reports how many ARP requests it answered")
+        if cm:
+            check(int(cm.group(1)) >= 1,
+                  f"and the count it reports is non-zero ({cm.group(1)})")
+        if cm and answered:
+            on_wire = len(answered)
+            check(int(cm.group(1)) == on_wire,
+                  f"the count inside the guest ({cm.group(1)}) matches the "
+                  f"replies on the wire ({on_wire})")
+
+    for f in scan_faults(aserial):
+        print(f"[{tag}] FAULT (arp boot) {f}")
+        bad += 1
 
     # ── the negative control ──
     check("NET: no usable ethernet card" in nonic,

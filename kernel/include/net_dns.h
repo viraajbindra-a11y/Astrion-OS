@@ -146,8 +146,8 @@ static inline int nf_dns_skip_name(const uint8_t *msg, int len, int off)
  * Returns 1 and sets *ip_out, or 0. Checked before believing anything: the id
  * is ours, it is a response and not a query, the reply code is 0, and there is
  * at least one answer. The id check matters for the same reason it did in
- * DHCP — the card is promiscuous and other machines' DNS traffic arrives here
- * looking entirely valid.
+ * DHCP: a late answer to a query of OURS, or a broadcast response from a
+ * resolver that got the address wrong, arrives here looking entirely valid.
  *
  * Walks PAST records that are not A/IN rather than stopping at the first one.
  * That is what makes a CNAME chain resolve: ask for www.example.com and the

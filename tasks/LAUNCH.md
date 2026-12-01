@@ -24,18 +24,25 @@ this file exists to stop them being confused again.
 **The rule from here: the tag is pushed the day the suite is green, not the day
 the work feels finished.**
 
+## Why the ISO had 0 downloads on Nov 30
+
+Same shape of failure, one step later. The ISO shipped on Oct 14 and is real,
+Latest, and one click away. The two posts were never written, so they were never
+sent, so nobody knew it existed. **A release nobody is told about is not a
+launch.** The drafts now exist (`tasks/launch-posts.md`); the only remaining
+step is a human pressing send.
+
 ## What launches
 
 The from-scratch kernel, as a downloadable ISO a stranger can boot in five
 minutes. Nothing else.
 
 The web-desktop freeze (`PLAN-SEPT.md`, decided 2026-09-13) ran to Oct 1 and
-has EXPIRED — it is Oct 14. The track is thawed, but it is still not what
-launches today, and two things are owed on it before anyone looks: valentina's
-deferred item 13 (the web CSS still disagrees with the kernel on accent colour,
-button shape and logo) and `js/apps/settings.js:443,454`, which still says
-"Ollama Settings" and "Ember runs on qwen3:8b" — untrue since the Qwen mod was
-renamed Kindling.
+has EXPIRED. The track is thawed, but it is still not what launches, and two
+things are owed on it before anyone looks: valentina's deferred item 13 (the web
+CSS still disagrees with the kernel on accent colour, button shape and logo) and
+`js/apps/settings.js:443,454`, which still says "Ollama Settings" and "Ember runs
+on qwen3:8b" — untrue since the Qwen mod was renamed Kindling.
 
 **The whole launch is five things:**
 
@@ -44,33 +51,37 @@ renamed Kindling.
    all 14 UI tests. The release body says plainly that this ISO has no brain
    module in it.
 2. **The README.** Leads with the kernel: one sentence, the QEMU one-liner, the
-   link to `docs/try-astrion.md`. Done 2026-09-13.
+   link to `docs/try-astrion.md`. Done 2026-09-13; rebuilt 2026-11-30 around a
+   15-second hook (screenshot of `exec rogue.elf`, scoped AI claim, web track
+   cut to a paragraph).
 3. **The demo GIF.** Recorded by rex from the os-v0.3 ISO, following
    `tasks/demo-2026-07-17/DEMO-SCRIPT.md` (Beat 3 = teach-it; no neural-net
    beat). Dropped into the README where the placeholder comment sits.
-4. **One Show HN post**, Oct 14.
-5. **One r/osdev post**, Oct 14.
+4. **One Show HN post**, drafted.
+5. **One r/osdev post**, drafted.
 
-The first line of both posts is the QEMU one-liner. The second line is the
-sentence: *an operating system written from scratch in C, with the AI built
-into the kernel; the AI has no path to the network.* No Product Hunt, no
-TikTok, no Twitter thread, no Dev.to. The audience today is zero (0 stars, 0
-forks); one honest post in each of the two rooms where people boot strange
+The first line of both posts is the QEMU one-liner. No Product Hunt, no TikTok,
+no Twitter thread, no Dev.to. The audience today is zero (0 stars, 0 forks, 0
+downloads); one honest post in each of the two rooms where people boot strange
 kernels is the entire distribution plan.
+
+**Order, decided 2026-11-30 (mira):** r/osdev first, Show HN two or three days
+later. r/osdev's critique arrives within hours and is free review; a Show HN that
+has already survived it is a better Show HN. Do not post both the same day — an
+HN thread needs the founder at a keyboard for its first hour.
 
 ## The ten-line checklist
 
 - [x] `os-v0.3` tag pushed; release-os.yml green; release marked Latest — **done 2026-10-14.** Fired twice: the first run failed on a LeakSanitizer finding and published nothing, which is the gate working. The second passed all 14 tests and shipped.
 - [x] `releases/latest` resolves to `astrion.iso`, not an Electron build — **done 2026-10-14**, confirmed against the GitHub API
-      *(workflow ready since Aug 5, has still never fired. This is the one item that has blocked the other nine for two months.)*
 - [ ] rex boots the *released* `astrion.iso` (not a CI artifact) in QEMU and runs `docs/try-astrion.md` top to bottom — rex
 - [ ] rex boots the released ISO in VirtualBox once, so the doc's "unconfirmed" line can be deleted or kept honestly — rex
-- [ ] demo GIF recorded from the released ISO, committed, README placeholder replaced — rex (record), founder (commit)
-- [ ] `docs/try-astrion.md` release link resolves to the exact release page — mira
+- [ ] demo GIF recorded from the released ISO, committed, README placeholder replaced — rex (record), founder (commit). **The existing `tasks/demo-2026-07-17/demo.gif` must not be used anywhere: it ends on the neural-net beat, which this download cannot reproduce.** Until it is re-recorded the README carries a still of `exec rogue.elf` instead, which is reproducible and whose every on-screen string is still live in the source.
+- [x] `docs/try-astrion.md` release link resolves to the exact release page — **done**; points at `releases/tag/os-v0.3`, founder confirms it is one click and marked Latest
 - [x] GitHub repo description + topics say "from-scratch kernel, AI inside the kernel", not Linux/GTK3 — **done 2026-09-13**
-- [ ] Show HN draft + r/osdev draft written, QEMU one-liner first, no claim the ISO cannot reproduce — mira, rex reads both before posting
-- [ ] Every claim in README, try-astrion.md and the release body re-checked against the released ISO — rex
-- [ ] Post both — founder. **NOT DONE. This is why the ISO has 0 downloads 46 days later.** The drafts were never written either, so there is nothing to send.
+- [x] Show HN draft + r/osdev draft written, QEMU one-liner first, no claim the ISO cannot reproduce — **done 2026-11-30, `tasks/launch-posts.md`.** rex still owes a read before either goes out.
+- [x] Every claim in README, try-astrion.md and the release body re-checked against the released ISO — **doc pass done 2026-11-30 (mira)**; rex's independent boot-check is the line above and is still open.
+- [ ] Post both — founder. **This is the only thing standing between the project and its first outside human.**
 
 ## What is NOT in this launch, said plainly
 
@@ -81,16 +92,30 @@ is exported off the PC and rex has booted it, "the AI runs inside the kernel"
 is a thing the code can do and not a thing this download does — and the posts
 must not claim otherwise.
 
+**The two true sentences, kept apart (mira, 2026-11-30):**
+
+- *In the download:* **the assistant is kernel code.** The thing that parses the
+  sentence and the thing that writes the file are the same binary in ring 0. No
+  daemon, no IPC, no socket. Verifiable in sixty seconds.
+- *Not in the download:* a transformer forward pass in ring 0 off a boot module.
+  Real, booted, never shipped with weights.
+
+Every piece of copy keeps these separate. Collapsing them into "AI inside the
+kernel" is the single sentence most likely to make a reader feel lied to ten
+minutes into QEMU, and that reader then disbelieves the true claims too.
+
 koa also found the reason it would not have worked even if it were there: the
-kernel's tokenizer is Qwen's and Ember speaks GPT-2 tiktoken, so the first real
-`ember.astrion` would have produced wrong tokens and never stopped. That is
-item 1 on his list and it is unfinished.
+kernel's tokenizer was Qwen's and Ember speaks GPT-2 tiktoken, so the first real
+`ember.astrion` would have produced wrong tokens and never stopped. **That landed
+2026-09-13 in commit 667362c** (AMW2 header, GPT-2 tokenizer mode in `tok.c`,
+tiktoken host gate) — it was quoted as the open launch blocker for six weeks
+after it was fixed. See the status note at the foot of `FLAWS-2026-09-13.md`.
 
 ## Cut order (decided 2026-09-13)
 
-**On Sep 20, if the release is not live, cut from the top down until it is.**
-Each line is a thing that can be removed from the ISO or the story without
-touching anything below it:
+**If the release is not live, cut from the top down until it is.** Each line is a
+thing that can be removed from the ISO or the story without touching anything
+below it:
 
 1. **Network stack out of the ISO.** e1000 + ARP/DHCP/ping/DNS and `net_test.py`
    are the newest, least-reviewed code and the release gate's slowest external
@@ -107,12 +132,10 @@ touching anything below it:
    the tiny test brain (or no brain, as today) is what ships, and the release
    body says so.
 
-Nothing below the network stack is cut before the network stack. Nothing is
-added to the ISO between now and Sep 28.
+Nothing below the network stack is cut before the network stack.
 
 ## Dates that are dead
 
 Aug 31 (YOUR-CHECKLIST.md), Dec 21 (ROADMAP-2026.md, ROADMAP-DEC-2026-v3.md,
 kernel/README.md), "end of September, browser in scope" (PLAN-SEPT.md, now
-amended). The browser is October at the earliest (`PLAN-SEPT.md`). If a date is
-not in this file it is not a date.
+amended). If a date is not in this file it is not a date.

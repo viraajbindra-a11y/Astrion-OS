@@ -34,6 +34,7 @@
 #include "pci.h"
 #include "e1000.h"
 #include "net_frame.h"
+#include "net.h"
 #include "net_dhcp.h"
 #include "net_dns.h"
 #include "task.h"
@@ -1563,10 +1564,16 @@ static void cmd_pci(int argc, char **argv) {
         console_putchar('\n');
     }
     console_set_color(COL_MUTED);
-    if (pci_find_class(0x02, 0x00))
-        console_puts("  ethernet is present - no driver yet, so no network\n");
-    else
+    /* This used to say "ethernet is present - no driver yet, so no network",
+     * which was true when it was written and false the day e1000.c landed. A
+     * stale line that tells a user the opposite of what the machine can do is
+     * worse than no line: `net` right below it works. */
+    if (!pci_find_class(0x02, 0x00))
         console_puts("  no ethernet controller on this machine\n");
+    else if (e1000_present())
+        console_puts("  ethernet is driven - say 'net' for its address\n");
+    else
+        console_puts("  ethernet is present but this kernel could not drive it\n");
     console_set_color(COL_WHITE);
 }
 
@@ -1620,10 +1627,14 @@ static void put_ip(uint32_t ip) {
 }
 
 /* Where DHCP put us. Zero until `net dhcp` succeeds; everything that needs a
- * source address reads it from here rather than assuming one. */
-static uint32_t g_my_ip, g_my_router, g_my_dns, g_my_mask;
-
-uint32_t net_my_ip(void) { return g_my_ip; }
+ * source address reads it from here rather than assuming one.
+ *
+ * It used to be four statics in this file. It moved to src/net.c because the
+ * ARP responder there needs to know what address to claim, and the shell is
+ * not the right authority on what this machine is called — a network service
+ * that has to ask the Terminal who it is would stop working the moment
+ * anything else wanted an address. The shell still OWNS the lease (it runs
+ * DHCP); it no longer stores it. */
 
 /* ─── how long to wait for an answer ───
  *
@@ -1656,7 +1667,7 @@ static int await_reply(uint8_t *rx, int cap, uint32_t xid,
                        struct nf_dhcp_reply *r, uint8_t want_type) {
     uint64_t deadline = pit_elapsed_ms() + NET_MS_DHCP;
     while (pit_elapsed_ms() < deadline) {
-        int n = e1000_recv(rx, cap);
+        int n = net_rx(rx, cap);
         if (n <= 0) continue;
         if (nf_dhcp_parse(rx, n, xid, e1000_mac(), r) && r->type == want_type)
             return 1;
@@ -1726,17 +1737,14 @@ static void do_dhcp(void) {
      * commonest DHCP bug there is: an offer is a reservation the server is
      * free to withdraw, and using it before the ACK means two machines can be
      * handed the same address. */
-    g_my_ip     = r.your_ip;
-    g_my_router = r.router;
-    g_my_dns    = r.dns;
-    g_my_mask   = r.subnet;
+    net_set_lease(r.your_ip, r.subnet, r.router, r.dns);
 
     console_set_color(COL_OK);
-    console_puts("this machine is "); put_ip(g_my_ip); console_putchar('\n');
+    console_puts("this machine is "); put_ip(net_my_ip()); console_putchar('\n');
     console_set_color(COL_WHITE);
-    if (g_my_mask)   { console_puts("  netmask "); put_ip(g_my_mask);   console_putchar('\n'); }
-    if (g_my_router) { console_puts("  router  "); put_ip(g_my_router); console_putchar('\n'); }
-    if (g_my_dns)    { console_puts("  dns     "); put_ip(g_my_dns);    console_putchar('\n'); }
+    if (net_my_mask())   { console_puts("  netmask "); put_ip(net_my_mask());   console_putchar('\n'); }
+    if (net_my_router()) { console_puts("  router  "); put_ip(net_my_router()); console_putchar('\n'); }
+    if (net_my_dns())    { console_puts("  dns     "); put_ip(net_my_dns());    console_putchar('\n'); }
 }
 
 /* Resolve one IP to a MAC, waiting for the reply. Shared by ping and anything
@@ -1744,11 +1752,11 @@ static void do_dhcp(void) {
  * normal thing to ask about, and the answer is silence. */
 static int arp_for(uint32_t ip, uint8_t *mac_out) {
     uint8_t frame[64], rx[2048];
-    int n = nf_arp_build(frame, e1000_mac(), g_my_ip, ip);
+    int n = nf_arp_build(frame, e1000_mac(), net_my_ip(), ip);
     if (!e1000_send(frame, (uint16_t)n)) return 0;
     uint64_t deadline = pit_elapsed_ms() + NET_MS_ARP;
     while (pit_elapsed_ms() < deadline) {
-        int r = e1000_recv(rx, (int)sizeof rx);
+        int r = net_rx(rx, (int)sizeof rx);
         if (r > 0 && nf_arp_is_reply_for(rx, r, ip, e1000_mac(), mac_out))
             return 1;
     }
@@ -1764,14 +1772,14 @@ static int arp_for(uint32_t ip, uint8_t *mac_out) {
  * and only then build the packet. The destination IP stays the host's either
  * way; only the Ethernet address changes. */
 static void do_ping(uint32_t target) {
-    if (!g_my_ip) {
+    if (!net_my_ip()) {
         console_set_color(COL_MUTED);
         console_puts("no address yet. say 'net dhcp' first.\n");
         console_set_color(COL_WHITE);
         return;
     }
 
-    uint32_t hop = nf_next_hop(target, g_my_ip, g_my_mask, g_my_router);
+    uint32_t hop = nf_next_hop(target, net_my_ip(), net_my_mask(), net_my_router());
     uint8_t hop_mac[6];
     if (!arp_for(hop, hop_mac)) {
         console_set_color(COL_MUTED);
@@ -1798,7 +1806,7 @@ static void do_ping(uint32_t target) {
         nf_eth_build(frame, hop_mac, e1000_mac(), ETH_P_IPV4);
         int ilen = nf_icmp_echo_build(frame + ETH_HDR_LEN + IP_HDR_LEN,
                                       id, seq, payload, (int)sizeof payload);
-        nf_ipv4_build(frame + ETH_HDR_LEN, g_my_ip, target, IP_PROTO_ICMP,
+        nf_ipv4_build(frame + ETH_HDR_LEN, net_my_ip(), target, IP_PROTO_ICMP,
                       (uint16_t)ilen, seq);
         int flen = ETH_HDR_LEN + IP_HDR_LEN + ilen;
 
@@ -1808,8 +1816,8 @@ static void do_ping(uint32_t target) {
         int ok = 0;
         uint64_t deadline = t0 + NET_MS_PING;
         while (!ok && pit_elapsed_ms() < deadline) {
-            int r = e1000_recv(rx, (int)sizeof rx);
-            if (r > 0 && nf_icmp_is_reply(rx, r, target, g_my_ip, id, seq))
+            int r = net_rx(rx, (int)sizeof rx);
+            if (r > 0 && nf_icmp_is_reply(rx, r, target, net_my_ip(), id, seq))
                 ok = 1;
         }
         console_puts("  seq "); console_put_u32(seq);
@@ -1849,18 +1857,18 @@ static void do_ping(uint32_t target) {
  * be tested — including the compression-pointer loop, which is a hang rather
  * than a wrong answer and is not something to discover on a booted machine. */
 static void do_dns(const char *name) {
-    if (!g_my_ip || !g_my_dns) {
+    if (!net_my_ip() || !net_my_dns()) {
         console_set_color(COL_MUTED);
         console_puts("no address or no resolver yet. say 'net dhcp' first.\n");
         console_set_color(COL_WHITE);
         return;
     }
 
-    uint32_t hop = nf_next_hop(g_my_dns, g_my_ip, g_my_mask, g_my_router);
+    uint32_t hop = nf_next_hop(net_my_dns(), net_my_ip(), net_my_mask(), net_my_router());
     uint8_t hop_mac[6];
     if (!arp_for(hop, hop_mac)) {
         console_set_color(COL_MUTED);
-        console_puts("cannot reach the resolver at "); put_ip(g_my_dns);
+        console_puts("cannot reach the resolver at "); put_ip(net_my_dns());
         console_puts(".\n");
         console_set_color(COL_WHITE);
         return;
@@ -1882,7 +1890,7 @@ static void do_dns(const char *name) {
     nf_eth_build(frame, hop_mac, e1000_mac(), ETH_P_IPV4);
     nf_udp_build(frame + ETH_HDR_LEN + IP_HDR_LEN, sport, DNS_PORT,
                  (uint16_t)qlen);
-    nf_ipv4_build(frame + ETH_HDR_LEN, g_my_ip, g_my_dns, IP_PROTO_UDP,
+    nf_ipv4_build(frame + ETH_HDR_LEN, net_my_ip(), net_my_dns(), IP_PROTO_UDP,
                   (uint16_t)(UDP_HDR_LEN + qlen), id);
     int flen = ETH_HDR_LEN + IP_HDR_LEN + UDP_HDR_LEN + qlen;
 
@@ -1897,10 +1905,10 @@ static void do_dns(const char *name) {
     uint8_t rx[2048];
     uint64_t deadline = pit_elapsed_ms() + NET_MS_DNS;
     while (pit_elapsed_ms() < deadline) {
-        int n = e1000_recv(rx, (int)sizeof rx);
+        int n = net_rx(rx, (int)sizeof rx);
         if (n <= 0) continue;
         int plen = 0;
-        const uint8_t *msg = nf_udp_payload(rx, n, sport, g_my_ip, g_my_dns,
+        const uint8_t *msg = nf_udp_payload(rx, n, sport, net_my_ip(), net_my_dns(),
                                             &plen);
         if (!msg) continue;
         uint32_t ip = 0;
@@ -1935,11 +1943,20 @@ static void cmd_net(int argc, char **argv) {
         console_puts("  link:  ");
         console_puts(e1000_link_up() ? "up\n" : "down (nothing plugged in)\n");
         console_puts("  ip:    ");
-        if (g_my_ip) { put_ip(g_my_ip); console_putchar('\n'); }
+        if (net_my_ip()) { put_ip(net_my_ip()); console_putchar('\n'); }
         else console_puts("none yet - say 'net dhcp'\n");
         console_puts("  sent:  "); console_put_u32(e1000_tx_count());
         console_puts("   received: "); console_put_u32(e1000_rx_count());
         console_puts("   dropped: "); console_put_u32(e1000_rx_dropped());
+        console_putchar('\n');
+        /* How many times the network asked who we are and got told. On a real
+         * LAN this climbs on its own every few minutes as the router's cache
+         * expires, and it staying at 0 while ping has stopped working is the
+         * single most useful thing this screen can say. */
+        console_puts("  arp answered: "); console_put_u32(net_arp_replies());
+        if (net_arp_reply_fails()) {
+            console_puts("   unsent: "); console_put_u32(net_arp_reply_fails());
+        }
         console_putchar('\n');
         console_set_color(COL_MUTED);
         console_puts("  try: net dhcp   then   net ping 10.0.2.2   or   net dns example.com\n");
@@ -1954,7 +1971,7 @@ static void cmd_net(int argc, char **argv) {
         return;
     }
     if (streq(argv[1], "ping")) {
-        uint32_t t = (argc >= 3) ? parse_ipv4(argv[2]) : g_my_router;
+        uint32_t t = (argc >= 3) ? parse_ipv4(argv[2]) : net_my_router();
         if (!t) {
             console_puts("usage: net ping <a.b.c.d>\n");
             return;
@@ -2000,7 +2017,7 @@ static void cmd_net(int argc, char **argv) {
     uint8_t mac[6];
     uint64_t deadline = pit_elapsed_ms() + NET_MS_ARP;
     while (pit_elapsed_ms() < deadline) {
-        int n = e1000_recv(rx, (int)sizeof rx);
+        int n = net_rx(rx, (int)sizeof rx);
         if (n > 0 && nf_arp_is_reply_for(rx, n, target, e1000_mac(), mac)) {
             console_set_color(COL_OK);
             put_ip(target);

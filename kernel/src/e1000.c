@@ -51,8 +51,8 @@
 #define STATUS_LU   (1u << 1)   /* link up */
 
 #define RCTL_EN     (1u << 1)
-#define RCTL_UPE    (1u << 3)   /* unicast promiscuous  */
-#define RCTL_MPE    (1u << 4)   /* multicast promiscuous */
+#define RCTL_UPE    (1u << 3)   /* unicast promiscuous — deliberately unused   */
+#define RCTL_MPE    (1u << 4)   /* multicast promiscuous — same (see RCTL set) */
 #define RCTL_BAM    (1u << 15)  /* accept broadcast     */
 #define RCTL_SECRC  (1u << 26)  /* strip the 4-byte CRC */
 
@@ -240,7 +240,35 @@ int e1000_init(void) {
      * from a ring that looks correct in every register dump. */
     wr(E_RDT, NRX - 1);
     g_rx_next = 0;
-    wr(E_RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC | RCTL_UPE | RCTL_MPE);
+
+    /* NOT PROMISCUOUS. The card filters to our own MAC plus broadcast, which
+     * is what RCTL_EN | RCTL_BAM says and is all this kernel has ever actually
+     * wanted: ARP and DHCP arrive as broadcast, every reply to us arrives as
+     * unicast to the address in RAL0/RAH0.
+     *
+     * RCTL_UPE | RCTL_MPE used to be set here and they are gone on purpose.
+     * Promiscuous mode is free under QEMU user-mode networking — slirp hands
+     * us only our own traffic anyway, so the bits changed nothing and looked
+     * harmless. On a real segment they are not harmless in either direction:
+     * every frame on the wire lands in a 32-descriptor ring that a polled
+     * driver drains at the main loop's pace, so one busy neighbour fills it,
+     * e1000_recv() spends its budget on other people's packets, and the one
+     * frame we were waiting for is the one that gets dropped. A kernel whose
+     * networking degrades with how busy the room is would be very hard to
+     * diagnose from the inside.
+     *
+     * Second reason, and the one that matters for a stranger's laptop: having
+     * the filter OFF meant nothing ever checked that the filter was RIGHT. The
+     * MAC in RAL0/RAH0 is what we answer ARP with and what we put in every
+     * frame we send; if read_mac() got it wrong, a promiscuous card still
+     * receives the replies and everything appears to work. With the filter on,
+     * a wrong MAC means silence — loudly, immediately, and at the first ping.
+     *
+     * The multicast table was already cleared above, so MPE off leaves the
+     * card accepting no groups, which is correct: nothing here speaks mDNS,
+     * IGMP or IPv6 neighbour discovery. The day something does, it registers
+     * its group in E_MTA — it does not reach for the promiscuous bit. */
+    wr(E_RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
 
     /* ─── transmit ring ─── */
     uint64_t txring = pmm_alloc();

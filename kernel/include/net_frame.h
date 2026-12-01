@@ -148,10 +148,11 @@ static inline int nf_arp_build(uint8_t *buf, const uint8_t *src_mac,
  * Returns 1 and fills mac_out, or 0.
  *
  * Every field is checked, not just the opcode. An ARP reply for a DIFFERENT
- * address is a completely normal thing to see on a shared network — the card
- * is in promiscuous mode and the wire is full of other people's conversations —
- * and accepting one would resolve the gateway to some unrelated machine's MAC
- * and then quietly send every packet to the wrong host.
+ * address is a completely normal thing to see on a shared network — a hub, a
+ * mirrored port or a switch still learning will all hand us other people's
+ * conversations — and accepting one would resolve the gateway to some
+ * unrelated machine's MAC and then quietly send every packet to the wrong
+ * host.
  */
 static inline int nf_arp_is_reply_for(const uint8_t *frame, int len,
                                       uint32_t want_ip, const uint8_t *our_mac,
@@ -174,6 +175,91 @@ static inline int nf_arp_is_reply_for(const uint8_t *frame, int len,
 
     nf_copy(mac_out, a + 8, ETH_ALEN);
     return 1;
+}
+
+/* Is this frame an ARP REQUEST asking who has `our_ip`?
+ *
+ * THE OTHER HALF OF ARP, and the half that was missing. Everything above asks
+ * questions; this is the one that gets asked. A router that has forgotten us —
+ * and every router forgets, ARP caches expire in minutes — broadcasts "who has
+ * 10.0.2.15?" and waits. A machine that never answers has no address as far as
+ * the rest of the network is concerned, so ping stops, DNS stops, and the
+ * kernel that was working a moment ago looks like it unplugged itself. It is
+ * never seen under QEMU user-mode networking, because slirp learns our MAC
+ * from the frames we send and never needs to ask.
+ *
+ * Fills sha_out (who to answer) and spa_out (their address, which goes in the
+ * reply's target fields). Returns 1 when this is a request for us.
+ *
+ * `our_ip` of 0 always returns 0: a machine with no address has nothing to
+ * claim, and answering "yes, 0.0.0.0 is at my MAC" would be a lie that
+ * poisons every cache that hears it.
+ */
+static inline int nf_arp_is_request_for(const uint8_t *frame, int len,
+                                        uint32_t our_ip, uint8_t *sha_out,
+                                        uint32_t *spa_out)
+{
+    if (!our_ip) return 0;
+    if (len < ETH_HDR_LEN + ARP_HDR_LEN) return 0;
+    if (nf_eth_type(frame) != ETH_P_ARP) return 0;
+
+    const uint8_t *a = frame + ETH_HDR_LEN;
+    if (nf_get16(a + 0) != ARP_HTYPE_ETH)  return 0;
+    if (nf_get16(a + 2) != ETH_P_IPV4)     return 0;
+    if (a[4] != ETH_ALEN || a[5] != 4)     return 0;
+    if (nf_get16(a + 6) != ARP_OP_REQUEST) return 0;
+    if (nf_get32(a + 24) != our_ip)        return 0;   /* asking about US */
+
+    /* The sender's hardware address is where the reply goes. Zero or broadcast
+     * there is malformed, and a reply sent to either one is a frame no machine
+     * will ever receive — so there is nothing to answer. */
+    if (nf_mac_is_zero(a + 8) || nf_mac_is_bcast(a + 8)) return 0;
+
+    /* A sender protocol address of 0.0.0.0 is an RFC 5227 ARP probe: a machine
+     * about to take an address checking whether anyone already has it. It is
+     * well formed and it DOES deserve an answer — that answer is exactly how
+     * the prober learns to pick a different address instead of colliding with
+     * us — but the reply cannot be unicast to an IP of 0.0.0.0 in any
+     * meaningful sense, so the caller sends it to the probe's MAC with a
+     * target protocol address of 0. That is what RFC 5227 section 2.4
+     * describes, and it is why spa is reported rather than rejected. */
+    nf_copy(sha_out, a + 8, ETH_ALEN);
+    *spa_out = nf_get32(a + 14);
+    return 1;
+}
+
+/* Build the ARP REPLY that answers the request above.
+ *
+ * Unicast, straight back to the asker: a reply is addressed to one machine, and
+ * broadcasting it would make every host on the segment cache an entry nobody
+ * asked for. sender/target are SWAPPED relative to the request — we are now
+ * the sender — and getting that backwards produces a frame that parses as a
+ * reply and tells the asker its own address is at our MAC.
+ *
+ * Returns the total frame length. ETH_MIN_FRAME matters here: 14 + 28 = 42
+ * bytes is short of the 60-byte Ethernet minimum, so the frame is zero-padded
+ * rather than relying on the card. e1000 TCTL_PSP does pad, but a reply that
+ * only reaches the wire intact because of a bit in a device register is a
+ * reply that breaks on the next card. */
+static inline int nf_arp_reply_build(uint8_t *buf, const uint8_t *our_mac,
+                                     uint32_t our_ip, const uint8_t *their_mac,
+                                     uint32_t their_ip)
+{
+    int n = nf_eth_build(buf, their_mac, our_mac, ETH_P_ARP);
+    uint8_t *a = buf + n;
+    nf_put16(a + 0, ARP_HTYPE_ETH);
+    nf_put16(a + 2, ETH_P_IPV4);
+    a[4] = ETH_ALEN;
+    a[5] = 4;
+    nf_put16(a + 6, ARP_OP_REPLY);
+    nf_copy(a + 8, our_mac, ETH_ALEN);          /* sender: us        */
+    nf_put32(a + 14, our_ip);
+    nf_copy(a + 18, their_mac, ETH_ALEN);       /* target: the asker */
+    nf_put32(a + 24, their_ip);
+
+    int len = n + ARP_HDR_LEN;
+    while (len < ETH_MIN_FRAME) buf[len++] = 0;
+    return len;
 }
 
 /* Dotted quad -> host-order uint32. 10.0.2.2 becomes 0x0A000202, which is also
@@ -363,9 +449,9 @@ static inline int nf_icmp_echo_build(uint8_t *p, uint16_t id, uint16_t seq,
 /* Is this frame an ICMP echo REPLY to the request we sent?
  *
  * The id and seq are ours and both are checked. Without them any ping reply
- * crossing the wire — including one meant for another process on another
- * machine, since the card is promiscuous — would be counted as ours, and the
- * round-trip time reported would be measuring somebody else's packet.
+ * that reached our ring — a stale answer to our own previous run, or a
+ * broadcast echo reply, both of which happen — would be counted as ours, and
+ * the round-trip time reported would be measuring somebody else's packet.
  */
 static inline int nf_icmp_is_reply(const uint8_t *frame, int len,
                                    uint32_t from_ip, uint32_t our_ip,

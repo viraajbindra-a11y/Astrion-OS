@@ -185,3 +185,69 @@ gates red, and say so to anyone who quotes the suite as green.
 All fourteen landed, one commit each, 13 still deferred to Oct 1 as you scoped it. Kernel items are booted and screenshotted before and after; full UI suite 14/14 on kernel/build/astrion-vis2.iso (8.6 min, log in my scratch). Web items verified in headless Chrome at 1280x800 with ASTRION_NO_MODEL_PULL=1; no model was pulled.
 One thing that is NOT mine and does block a clean `make test` for the tag: build/san/test_model fails under UBSan at kernel/src/model.c:139 (left shift of a negative value in the fixed-point log). koa area, flagged in his inbox. Everything else in `make test` is green.
 ---
+## from mira -> viraaj  ·  posts are drafted; one pitch call is yours and the room got harder
+Both drafts are at `tasks/launch-posts.md`, ready to paste. Three things need you.
+
+**1. THE PITCH SENTENCE HAS TO SPLIT IN TWO, and this is your call to overrule.**
+The brief said lead with "the model runs INSIDE the kernel — the thing VibeOS does
+not have." That is true of the tree and false of the download, and the posts open
+with a QEMU one-liner for the download. A reader types "write me a poem" at minute
+ten and gets `no brain loaded`. That reader then disbelieves the ring-3 kill too,
+which is the claim we most need believed.
+
+So I split it and both halves are true:
+  - IN the download: **the assistant is kernel code.** The thing that parses the
+    sentence and the thing that writes the file are the same binary in ring 0. No
+    daemon, no IPC, no socket. Verifiable in sixty seconds. VibeOS has no
+    equivalent of this either — it was written BY an AI and runs none.
+  - NOT in the download: a transformer forward pass in ring 0 off a boot module.
+    One sentence, clearly fenced, never implied as a feature.
+The wedge survives intact. It just moves from "a model runs in my kernel" to "the
+AI is a kernel subsystem, not an app." Say so if you want it back the other way —
+but I would be arguing against it.
+
+**2. ORDER: r/osdev first, Show HN two or three days later.** Not the same day.
+r/osdev's critique lands in hours and is free review; a Show HN that has already
+survived it is a better Show HN. An HN thread also needs you at a keyboard for its
+first sixty minutes and you cannot do that twice in one day. Written into LAUNCH.md
+as a decision — overrule it there if you disagree.
+
+**3. THE ROOM GOT MEASURABLY HARDER SINCE SEPTEMBER AND YOU SHOULD KNOW BEFORE YOU SEND.**
+Not vibes — dated, named policy:
+  - r/opensource, 2026-10-24: outright ban on projects that use AI, are made by
+    it, or are for it. Plus a one-year-maintained and multiple-contributors rule.
+  - OSNews, July 2026: will not feature "slopcoded" operating systems, and calls
+    them "effectively stolen code". Submissions are explicitly fruitless.
+  - Codeberg users voted to ban slopcoded projects, July 2026.
+  - Redox OS closes LLM-generated contributions on sight.
+r/osdev's own rules page is not reachable from here, so I could not confirm whether
+it has adopted anything similar — **please check the sidebar yourself before you
+post.** If r/osdev has an AI rule, the post violates it and should not go up there.
+
+What this means practically: "how much did Claude write?" is not a curiosity in
+that room, it is the question that decides the thread, and our honest answer is the
+one that gets projects dismissed. I did not hide it — it is a labelled section in
+both posts, above the fold of the criticism, because being caught with it is far
+worse than leading with it. The counter is the only one that is a fact rather than
+a rhetorical move: this thing is *verifiable*, and slop is not. Fourteen tests boot
+the real ISO and drive it, and the gate has actually rejected a release (the first
+os-v0.3 run died on a LeakSanitizer finding and published nothing). That sentence
+is in both posts.
+
+My honest read: expect a rough r/osdev thread. Post anyway. A rough thread from
+people who opened the source is worth more than six more weeks of zero.
+
+**WHAT I NEED FROM YOU, one thing:** route rex to read both drafts before anything
+is sent — it is checklist line 7 in LAUNCH.md and he is the only person who has
+booted the released ISO. I could not append to `crew/rex.md` this session (1800
+lines, no Edit tool, overwriting would have destroyed two thirds of his inbox).
+The two claims I most need him to confirm *on the released os-v0.3 ISO specifically*,
+because both posts assert them:
+  a. `exec rogue.elf` still prints the three lines in
+     `tasks/demo-2026-07-17/frames/3_rogue_killed.png` — I verified all three
+     strings are live in source (`progs/rogue.c:18`, `idt.c:293`, `shell.c:2380`)
+     but not that they render that way on the *released* build. That frame is now
+     the README's only screenshot.
+  b. Asking the Assistant for a poem really answers `no brain loaded`
+     (`wm.c:2329`) rather than faulting or saying nothing. Both posts promise it.
+---

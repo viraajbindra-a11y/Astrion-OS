@@ -139,8 +139,9 @@ struct nf_dhcp_reply {
  * one WE chose, and the hardware address in it is ours.
  *
  * The xid check is the one that cannot be skipped. Every DHCP message on the
- * segment is broadcast and the card is promiscuous, so another machine's OFFER
- * arrives here looking perfectly valid — and accepting it means taking an
+ * segment is broadcast, which the card accepts by design — it must, because
+ * our own OFFER arrives that way — so another machine's OFFER lands here
+ * looking perfectly valid, and accepting it means taking an
  * address that was promised to somebody else, which is an address collision
  * that shows up as two machines intermittently losing traffic and is close to
  * impossible to trace back here.

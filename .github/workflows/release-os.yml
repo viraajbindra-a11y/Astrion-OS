@@ -20,6 +20,13 @@ name: Release Astrion OS (bootable ISO)
 #
 #   Manual:  Actions -> this workflow -> Run workflow -> type a version
 #   By tag:  git tag os-v0.3 && git push origin os-v0.3
+#
+# THE BODY BELOW IS READ BY STRANGERS AND MUST NOT OUTRUN THE FILE IT SHIPS.
+# It used to open with "with the AI built into the kernel", which a reader
+# reasonably takes to mean a language model is in the download. It is not, and
+# has never been. The assistant is kernel code; the model is a separate boot
+# module that no release has ever carried. Keep the first line scoped, and
+# re-check every sentence here against the ISO before each tag.
 
 on:
   workflow_dispatch:
@@ -112,29 +119,33 @@ jobs:
             kernel/astrion.iso
             kernel/astrion.iso.sha256
           body: |
-            An operating system written from scratch in C, with the AI built into the kernel. No Linux underneath.
+            An operating system written from scratch in C — no Linux underneath. Its assistant is kernel code, not an app: the thing that reads your sentence and the thing that writes your file are the same binary in ring 0. **There is no language model in this ISO** (see *What doesn't, yet*).
 
             ```
             qemu-system-x86_64 -cdrom astrion.iso -m 512
             ```
 
-            Download `astrion.iso` below. **[How to run it](https://github.com/${{ github.repository }}/blob/main/docs/try-astrion.md)** — about five minutes in QEMU, VirtualBox or UTM; no spare computer needed.
+            Download `astrion.iso` below. **[How to run it](https://github.com/${{ github.repository }}/blob/main/docs/try-astrion.md)** — about five minutes in QEMU; no spare computer needed.
+
+            Twenty seconds in, type `exec rogue.elf` in the Terminal. It is a ring-3 program shipped in the image whose only job is to write to kernel memory. The CPU kills it; the shell keeps its prompt.
 
             ### What works
-            A desktop with draggable windows · a Terminal with 52 commands · a text editor that saves to a real filesystem · a file browser · calculator · system monitor · settings · Snake · an Assistant that runs the machine from plain English ("write hello to notes.txt", "how much memory", "set the accent to teal") and **learns how you phrase things**, remembering it across reboots. `net` in the Terminal does ARP, DHCP, ping and DNS on QEMU's virtual card — a driver and a stack, not a browser.
+            A desktop with draggable windows · a Terminal with 52 commands · a text editor that saves to a real filesystem · a file browser · calculator · system monitor · settings · Snake · an Assistant that runs the machine from plain English ("write hello to notes.txt", "how much memory", "set the accent to teal") and **learns how you phrase things**, remembering it across reboots. Underneath: a preemptive scheduler, ring-3 programs with their own address spaces behind nine syscalls, an ELF loader, and a filesystem that keeps two generations with a checksum so a power cut mid-`sync` cannot destroy your image.
 
-            The Assistant lives inside the kernel and has no path to the network.
+            `net` in the Terminal does ARP, DHCP, ping and DNS on QEMU's virtual card — client-side only, a driver and a bench, not a browser. The Assistant lives inside the kernel and has no path to it.
 
             ### What doesn't, yet
-            - **This ISO has no brain in it.** The on-device language model loads from a separate boot module that is not shipped here. Ask the Assistant to write a poem and it says "no brain loaded"; every other answer (files, machine, settings) is live.
+            - **There is no language model in this ISO.** The kernel has a transformer runtime that loads weights from a separate boot module and runs the forward pass in ring 0 — it works and has been booted — but no weight file ships here, and the only weights it has ever run are random test weights. Ask the Assistant to write a poem and it says `no brain loaded`; every other answer (files, machine, settings, learning) is live.
             - Has never been run on real hardware — emulator only.
+            - QEMU is the only tested configuration. VirtualBox and UTM are unconfirmed.
+            - No TCP, no HTTP, no browser. No USB, no SMP, single core, ATA PIO only.
             - Cannot be installed to a hard drive.
             - The Assistant is not a chatbot. It runs the machine.
 
             ### Every build is tested
-            Fourteen automated tests boot this exact ISO in QEMU and drive it with a real mouse and keyboard, checking real pixels, real text and, for networking, a packet capture taken from outside the guest. This release does not exist unless all fourteen passed.
+            Fourteen automated tests boot this exact ISO in QEMU and drive it with a real mouse and keyboard, checking real pixels, real text and, for networking, a packet capture taken from outside the guest. One of them power-cycles the VM and checks your file came back. This release does not exist unless all fourteen passed.
 
-            Found a bug? [Open an issue](https://github.com/${{ github.repository }}/issues) — say what you did, what happened, and which emulator you used.
+            Found a bug? [Open an issue](https://github.com/${{ github.repository }}/issues) — say what you did, what happened, and which emulator on which host OS.
 
       - name: Upload evidence
         if: always()

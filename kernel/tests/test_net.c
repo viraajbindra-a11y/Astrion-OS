@@ -15,9 +15,10 @@
  * Every acceptance row has a REJECTION row beside it: a frame that differs in
  * exactly one field and must NOT be accepted. Those are the ones that matter.
  * A parser that returns 1 unconditionally passes every acceptance test ever
- * written, and on a real network — where the card is in promiscuous mode and
- * the wire is full of other people's ARP traffic — it resolves the gateway to
- * a stranger's MAC and sends every packet to the wrong machine.
+ * written, and on a real network — where ARP is broadcast, so every machine's
+ * questions reach every other machine whatever the card's filter is set to —
+ * it resolves the gateway to a stranger's MAC and sends every packet to the
+ * wrong machine.
  */
 #include <stdio.h>
 #include <string.h>
@@ -182,9 +183,10 @@ int main(void)
         accepts(nf_arp_is_reply_for(f, 42, ASKED, OUR_MAC, mac), 0,
                 "REJECT: it is a REQUEST - somebody asking, not answering");
 
-        /* THE ONE THAT MATTERS ON A REAL NETWORK. Every machine on a shared
-         * segment broadcasts ARP, the card is promiscuous, and a parser that
-         * skips this check resolves the gateway to whoever spoke last. */
+        /* THE ONE THAT MATTERS ON A REAL NETWORK. ARP requests are sent to
+         * broadcast, so every machine's questions reach us whatever the card's
+         * filter is set to, and a parser that skips this check resolves the
+         * gateway to whoever spoke last. */
         make_reply(f);
         nf_put32(f + ETH_HDR_LEN + 14, nf_ip(10, 0, 2, 99));
         accepts(nf_arp_is_reply_for(f, 42, ASKED, OUR_MAC, mac), 0,
@@ -216,7 +218,168 @@ int main(void)
                 "REJECT: htype is not Ethernet");
     }
 
-    /* ═══ 6. The MAC sanity guards, on their own. ═══
+    /* ═══ 6. ANSWERING ARP - the half that was missing. ═══
+     *
+     * Everything above is Astrion asking a question. This is Astrion being
+     * asked one, which is what actually keeps a machine on a network: a router
+     * forgets our MAC every few minutes, broadcasts "who has 10.0.2.15?", and
+     * a host that does not answer silently ceases to exist. Ping stops, DNS
+     * stops, and nothing inside the kernel looks wrong.
+     *
+     * Never seen under QEMU user-mode networking, which is the only network
+     * this code had ever been on - slirp learns our MAC from the frames we
+     * send and never needs to ask. So the whole direction went untested and
+     * unimplemented together, and the first place it bites is somebody else's
+     * LAN. This section is the frame-level half; tools/net_test.py injects a
+     * real request from outside the guest for the other half.
+     *
+     * Expected bytes written from RFC 826 and RFC 5227, not read off the code.
+     */
+    {
+        const uint32_t OUR_IP = nf_ip(10, 0, 2, 15);
+
+        /* A request from the gateway, exactly as it arrives: broadcast, asking
+         * about us. Rebuilt per row so each rejection breaks ONE field. */
+        #define MAKE_REQUEST()                                                 \
+            do {                                                               \
+                static const uint8_t bc[6] = {0xff,0xff,0xff,0xff,0xff,0xff};  \
+                memset(q, 0, sizeof q);                                        \
+                nf_eth_build(q, bc, GW_MAC, ETH_P_ARP);                        \
+                uint8_t *a = q + ETH_HDR_LEN;                                  \
+                nf_put16(a + 0, ARP_HTYPE_ETH);                                \
+                nf_put16(a + 2, ETH_P_IPV4);                                   \
+                a[4] = 6; a[5] = 4;                                            \
+                nf_put16(a + 6, ARP_OP_REQUEST);                               \
+                nf_copy(a + 8, GW_MAC, 6);                                     \
+                nf_put32(a + 14, nf_ip(10, 0, 2, 2));                          \
+                nf_put32(a + 24, OUR_IP);                                      \
+            } while (0)
+
+        uint8_t q[64];
+        uint8_t sha[6];
+        uint32_t spa;
+
+        MAKE_REQUEST();
+        accepts(nf_arp_is_request_for(q, 42, OUR_IP, sha, &spa), 1,
+                "a broadcast ARP request asking who has our address");
+        bytes_are(sha, GW_MAC, 6, "  ...and it hands back who to answer");
+        eq_int((long)spa, (long)nf_ip(10,0,2,2), "  ...and their address");
+
+        /* THE ONE THAT MATTERS ON A REAL SEGMENT. Every machine on the wire
+         * broadcasts ARP all day. Answering a request about somebody ELSE's
+         * address is not a cosmetic bug - it tells the asker that the host it
+         * wants is at OUR MAC, and we then receive and drop traffic meant for
+         * a machine that was working fine. */
+        MAKE_REQUEST();
+        nf_put32(q + ETH_HDR_LEN + 24, nf_ip(10, 0, 2, 99));
+        accepts(nf_arp_is_request_for(q, 42, OUR_IP, sha, &spa), 0,
+                "REJECT: a real request, about somebody ELSE's address");
+
+        MAKE_REQUEST();
+        nf_put16(q + ETH_HDR_LEN + 6, ARP_OP_REPLY);
+        accepts(nf_arp_is_request_for(q, 42, OUR_IP, sha, &spa), 0,
+                "REJECT: it is a REPLY - somebody answering, not asking");
+
+        /* A machine with no address has nothing to claim. Answering from
+         * 0.0.0.0 would put our MAC in the asker's cache against an address
+         * we do not have, which is a lie that outlives the boot. */
+        MAKE_REQUEST();
+        nf_put32(q + ETH_HDR_LEN + 24, 0);
+        accepts(nf_arp_is_request_for(q, 42, 0, sha, &spa), 0,
+                "REJECT: we have no address yet, so there is nothing to claim");
+
+        MAKE_REQUEST();
+        accepts(nf_arp_is_request_for(q, 41, OUR_IP, sha, &spa), 0,
+                "REJECT: one byte short of a whole ARP frame");
+
+        MAKE_REQUEST();
+        nf_put16(q + 12, ETH_P_IPV4);
+        accepts(nf_arp_is_request_for(q, 42, OUR_IP, sha, &spa), 0,
+                "REJECT: ethertype says IPv4, so the ARP body is not ARP");
+
+        MAKE_REQUEST();
+        q[ETH_HDR_LEN + 5] = 16;
+        accepts(nf_arp_is_request_for(q, 42, OUR_IP, sha, &spa), 0,
+                "REJECT: plen is not 4, so this is not asking about IPv4");
+
+        MAKE_REQUEST();
+        nf_put16(q + ETH_HDR_LEN + 0, 6);
+        accepts(nf_arp_is_request_for(q, 42, OUR_IP, sha, &spa), 0,
+                "REJECT: htype is not Ethernet");
+
+        /* A reply addressed to 00:00:00:00:00:00 or to broadcast is a frame no
+         * machine receives, so there is nothing to answer. */
+        MAKE_REQUEST();
+        for (int i = 0; i < 6; i++) q[ETH_HDR_LEN + 8 + i] = 0;
+        accepts(nf_arp_is_request_for(q, 42, OUR_IP, sha, &spa), 0,
+                "REJECT: asker's MAC is all zero - a reply could not reach it");
+
+        MAKE_REQUEST();
+        for (int i = 0; i < 6; i++) q[ETH_HDR_LEN + 8 + i] = 0xFF;
+        accepts(nf_arp_is_request_for(q, 42, OUR_IP, sha, &spa), 0,
+                "REJECT: asker's MAC is broadcast - not a valid source");
+
+        /* An RFC 5227 ARP PROBE: sender protocol address 0.0.0.0, from a
+         * machine checking whether anyone already holds the address it wants.
+         * It is well formed and it MUST be answered - our answer is exactly
+         * how it learns to pick a different address instead of colliding with
+         * us and taking us both off the network. Rejecting it would be the
+         * easy mistake, so it gets a row of its own. */
+        MAKE_REQUEST();
+        nf_put32(q + ETH_HDR_LEN + 14, 0);
+        accepts(nf_arp_is_request_for(q, 42, OUR_IP, sha, &spa), 1,
+                "ACCEPT: an RFC 5227 probe from 0.0.0.0 still deserves an answer");
+        eq_int((long)spa, 0L, "  ...and its address is reported as 0.0.0.0");
+
+        /* ── the reply we put on the wire, byte for byte ── */
+        {
+            uint8_t r[64];
+            memset(r, 0xAA, sizeof r);       /* poison, so padding is checked */
+            int n = nf_arp_reply_build(r, OUR_MAC, OUR_IP, GW_MAC,
+                                       nf_ip(10, 0, 2, 2));
+            /* 42 bytes of ARP padded to the 60-byte Ethernet minimum. Relying
+             * on the card's TCTL_PSP to pad instead would work on this card
+             * and break on the next one. */
+            eq_int(n, 60, "the reply is padded to the Ethernet minimum");
+
+            static const uint8_t want[60] = {
+                0x52,0x55,0x0a,0x00,0x02,0x02,   /* UNICAST back to the asker  */
+                0x52,0x54,0x00,0x12,0x34,0x56,   /* from us                    */
+                0x08,0x06,                       /* ethertype ARP              */
+                0x00,0x01,                       /* htype  = Ethernet          */
+                0x08,0x00,                       /* ptype  = IPv4              */
+                0x06,                            /* hlen   = 6                 */
+                0x04,                            /* plen   = 4                 */
+                0x00,0x02,                       /* op     = REPLY             */
+                0x52,0x54,0x00,0x12,0x34,0x56,   /* sender hardware = US       */
+                0x0a,0x00,0x02,0x0f,             /* sender protocol = 10.0.2.15*/
+                0x52,0x55,0x0a,0x00,0x02,0x02,   /* target hardware = the asker*/
+                0x0a,0x00,0x02,0x02,             /* target protocol = 10.0.2.2 */
+                0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, /* padding, and it must be 0  */
+                0,0,
+            };
+            bytes_are(r, want, 60, "the ARP reply, field by field");
+
+            /* The swap is the whole bug surface here. A reply that copied the
+             * request's sender/target straight through parses perfectly and
+             * tells the asker its own address is at our MAC. */
+            eq_int(nf_get16(r + 12) == ETH_P_ARP, 1, "  it is still ARP");
+            eq_int(r[0] != 0xff, 1, "  and it is NOT broadcast");
+
+            /* THE ROUND TRIP. Our reply must be something the asker's own
+             * parser accepts - and nf_arp_is_reply_for is that parser, so
+             * checking it here means both directions agree on one layout
+             * rather than each being self-consistent. */
+            uint8_t learned[6] = {0};
+            accepts(nf_arp_is_reply_for(r, n, OUR_IP, GW_MAC, learned), 1,
+                    "and the asker's own parser accepts what we sent");
+            bytes_are(learned, OUR_MAC, 6, "  ...and learns OUR MAC from it");
+        }
+
+        #undef MAKE_REQUEST
+    }
+
+    /* ═══ 7. The MAC sanity guards, on their own. ═══
      *
      * A card that failed to load its EEPROM presents 00:00:00:00:00:00, and a
      * card that is not responding at all reads back as all-ones. Both are
@@ -237,7 +400,7 @@ int main(void)
         eq_int(nf_mac_eq(OUR_MAC, near), 0, "differing in the last byte differs");
     }
 
-    /* ═══ 7. Dotted quad. ═══ */
+    /* ═══ 8. Dotted quad. ═══ */
     {
         eq_int((long)nf_ip(10,0,2,2),      0x0A000202L, "10.0.2.2");
         eq_int((long)nf_ip(10,0,2,15),     0x0A00020FL, "10.0.2.15");
@@ -245,7 +408,7 @@ int main(void)
         eq_int((long)nf_ip(0,0,0,0),       0L,          "the unspecified address");
     }
 
-    /* ═══ 8. The internet checksum (RFC 1071). ═══
+    /* ═══ 9. The internet checksum (RFC 1071). ═══
      *
      * The vector is a PUBLISHED IPv4 header with a published checksum, not
      * something this code produced. Three rows below it are the three ways
@@ -287,7 +450,7 @@ int main(void)
         eq_int(nf_checksum(hdr, 0), 0xFFFF, "an empty range sums to nothing");
     }
 
-    /* ═══ 9. IPv4 and UDP headers. ═══ */
+    /* ═══ 10. IPv4 and UDP headers. ═══ */
     {
         uint8_t p[128] = {0};
         int n = nf_ipv4_build(p, nf_ip(10,0,2,15), nf_ip(10,0,2,2),
@@ -327,7 +490,7 @@ int main(void)
         eq_int(nf_get16(u + 6), 0, "checksum left 0 - legal over IPv4");
     }
 
-    /* ═══ 10. DHCP DISCOVER, field by field against RFC 2131. ═══ */
+    /* ═══ 11. DHCP DISCOVER, field by field against RFC 2131. ═══ */
     {
         uint8_t f[512];
         int n = nf_dhcp_build(f, OUR_MAC, 0xDEADBEEF, DHCP_DISCOVER, 0, 0);
@@ -364,7 +527,7 @@ int main(void)
         eq_int(d[242], DHCP_DISCOVER, "  ...and it is a DISCOVER");
     }
 
-    /* ═══ 11. DHCP REQUEST carries the two options that make it answerable. ═══
+    /* ═══ 12. DHCP REQUEST carries the two options that make it answerable. ═══
      *
      * A REQUEST without option 50 and option 54 is met with silence: the
      * server cannot tell which of its offers is being accepted, and silence
@@ -385,7 +548,7 @@ int main(void)
                "never in ciaddr, and putting it there gets no reply");
     }
 
-    /* ═══ 12. Reading an OFFER, and refusing everybody else's. ═══ */
+    /* ═══ 13. Reading an OFFER, and refusing everybody else's. ═══ */
     {
         /* Build a reply the way a server would, so each rejection row can
          * break exactly one field of something known good. */
@@ -424,9 +587,10 @@ int main(void)
         eq_int((long)r.dns,       (long)nf_ip(10,0,2,3),  "  ...dns 10.0.2.3");
 
         /* THE ONE THAT CAUSES ADDRESS COLLISIONS. Every DHCP message on the
-         * segment is broadcast and the card is promiscuous, so another
-         * machine's OFFER arrives here looking perfectly valid. Taking it
-         * means taking an address promised to somebody else. */
+         * segment is broadcast, which the card accepts by design (it has to -
+         * our own OFFER arrives that way), so another machine's OFFER lands
+         * here looking perfectly valid. Taking it means taking an address
+         * promised to somebody else. */
         MAKE_OFFER();
         nf_put32(f + 14 + 20 + 8 + 4, XID ^ 0xFFFFFFFFu);
         accepts(nf_dhcp_parse(f, FLEN, XID, OUR_MAC, &r), 0,
@@ -485,7 +649,7 @@ int main(void)
         #undef MAKE_OFFER
     }
 
-    /* ═══ 13. ICMP echo, and the routing decision in front of it. ═══ */
+    /* ═══ 14. ICMP echo, and the routing decision in front of it. ═══ */
     {
         uint8_t ic[64];
         static const uint8_t pay[8] = { 'a','s','t','r','i','o','n','!' };
@@ -569,7 +733,7 @@ int main(void)
                (long)GW, "...and a /24 does not");
     }
 
-    /* ═══ 14. DNS. The parser is the hard part; see net_dns.h. ═══ */
+    /* ═══ 15. DNS. The parser is the hard part; see net_dns.h. ═══ */
     {
         uint8_t p[512];
 
