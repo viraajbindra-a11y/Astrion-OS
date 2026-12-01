@@ -242,11 +242,121 @@ extern uint32_t fb_height_x(void);
 /* Ring-3 fault handling: a fault from CPL 3 kills the user task instead of
  * panicking the kernel (console + task hooks). */
 extern void        console_puts(const char *s);
+extern void        console_put_hex64(uint64_t v);
 extern void        console_set_color(uint32_t rgb);
 extern uint64_t    console_lock(void);        /* see console.h — masks IRQs */
 extern void        console_unlock(uint64_t f);
 extern void        task_exit(void);
 extern const char *task_current_name(void);
+
+/* ─── reading a fault, instead of just announcing one ───────────────
+ *
+ * The panic screen used to print vector, error code, RIP, RSP, RFLAGS and
+ * RAX..RDX. For a #PF that is nearly everything EXCEPT the one number anybody
+ * needs: the address that was touched. It is in CR2, the handler never read
+ * it, and "a page fault happened somewhere" is not a bug report.
+ *
+ * The other half is the stack. RIP alone says which function died; the qwords
+ * at RSP say who called it, and on a kernel with no debugger that call chain
+ * is the whole diagnosis.
+ *
+ * READING THE STACK CAN ITSELF FAULT, and that is the hazard that has to be
+ * handled rather than hoped about. A trashed RSP is a common CAUSE of the
+ * panic, and dereferencing it from in here is a second fault inside the fault
+ * handler — a double fault, which loses the panic entirely and leaves a
+ * triple-fault reboot loop with nothing printed. A diagnostic that destroys
+ * the diagnosis is worse than no diagnostic.
+ *
+ * So every address is checked before it is read: canonical, aligned, and
+ * actually PRESENT according to a walk of the live page tables. That walk is
+ * read-only, takes no locks, writes nothing and flushes nothing, which is all
+ * a panic handler is allowed to do.
+ */
+
+#define PTE_P        (1ull << 0)
+#define PTE_PS       (1ull << 7)   /* this entry IS a page, not a table */
+#define PTE_ADDR     0x000FFFFFFFFFF000ull
+
+/* How far boot/multiboot2.S identity-mapped. A page table's physical address
+ * is used here AS a kernel pointer, which is only valid inside that map, so a
+ * table pointer past the limit must not be followed. Same runtime derivation
+ * as pmm.c, from the same flag the boot code sets. */
+extern uint64_t pdpe1gb_used;
+
+static uint64_t idmap_limit_x(void) {
+    return pdpe1gb_used ? (512ull << 30) : 0x100000000ull;
+}
+
+static int table_ok(uint64_t phys) {
+    return phys != 0 && phys < idmap_limit_x() && (phys & 0xFFFull) == 0;
+}
+
+/* Is `va` backed by a present page in the CURRENTLY LOADED address space?
+ *
+ * From CR3, not from the boot PML4: a ring-3 task runs on its own per-process
+ * page tables, and a panic can arrive while one of those is loaded. Walking
+ * the wrong tree would report a mapped stack as unmapped (so we would print
+ * nothing useful) or, far worse, an unmapped one as mapped. */
+static int page_present(uint64_t va) {
+    /* Non-canonical first. Bits 63:48 must all equal bit 47; touching an
+     * address where they do not is a #GP, not a #PF, and from inside this
+     * handler that is still a double fault. */
+    uint64_t hi = va >> 47;
+    if (hi != 0 && hi != 0x1FFFFull) return 0;
+
+    uint64_t cr3;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    uint64_t t_phys = cr3 & PTE_ADDR;
+    if (!table_ok(t_phys)) return 0;
+
+    const uint64_t *t = (const uint64_t *)(uintptr_t)t_phys;
+    uint64_t e = t[(va >> 39) & 0x1FF];              /* PML4E */
+    if (!(e & PTE_P) || !table_ok(e & PTE_ADDR)) return 0;
+
+    t = (const uint64_t *)(uintptr_t)(e & PTE_ADDR);
+    e = t[(va >> 30) & 0x1FF];                       /* PDPTE */
+    if (!(e & PTE_P)) return 0;
+    if (e & PTE_PS) return 1;                        /* a 1 GiB page */
+    if (!table_ok(e & PTE_ADDR)) return 0;
+
+    t = (const uint64_t *)(uintptr_t)(e & PTE_ADDR);
+    e = t[(va >> 21) & 0x1FF];                       /* PDE */
+    if (!(e & PTE_P)) return 0;
+    if (e & PTE_PS) return 1;                        /* a 2 MiB page */
+    if (!table_ok(e & PTE_ADDR)) return 0;
+
+    t = (const uint64_t *)(uintptr_t)(e & PTE_ADDR);
+    return (t[(va >> 12) & 0x1FF] & PTE_P) != 0;     /* PTE */
+}
+
+/* One qword off the stack, or 0 and *ok = 0. Checked per qword rather than
+ * once for the whole block, which costs four table reads and handles a run
+ * that straddles a page boundary — where the first half is readable and the
+ * second half is not — for free. */
+static uint64_t peek_qword(uint64_t va, int *ok) {
+    if ((va & 7u) || !page_present(va)) { *ok = 0; return 0; }
+    *ok = 1;
+    return *(const volatile uint64_t *)(uintptr_t)va;
+}
+
+/* How many qwords of stack to show. Eight is the depth at which a call chain
+ * usually becomes obvious and still fits on a photographed screen. */
+#define PANIC_STACK_WORDS 8
+
+/* The page-fault error code, in words.
+ *
+ * Five bits, and they turn "a page fault" into a sentence. Bit 0 inverted is
+ * the one people misread: SET means the page was present and the access was
+ * not allowed, CLEAR means there was nothing mapped there at all — opposite
+ * causes, and a null-pointer dereference versus a permission bug is the first
+ * fork in every diagnosis. Written out so nobody has to remember. */
+static void put_pf_reason(uint64_t ec) {
+    serial_puts_x((ec & 1) ? "protection violation" : "page not present");
+    serial_puts_x((ec & 2) ? ", on a WRITE" : ", on a READ");
+    serial_puts_x((ec & 4) ? ", from ring 3" : ", from ring 0");
+    if (ec & 8)  serial_puts_x(", reserved bit set in a page table");
+    if (ec & 16) serial_puts_x(", on an INSTRUCTION FETCH");
+}
 
 static const char *exception_name(uint32_t v) {
     static const char *names[32] = {
@@ -267,6 +377,19 @@ static const char *exception_name(uint32_t v) {
 }
 
 void isr_handler(struct registers *r) {
+    /* CR2 FIRST, before anything else runs.
+     *
+     * CR2 holds the address a page fault touched, and it is live state: the
+     * next page fault anywhere overwrites it. Nothing below is supposed to
+     * fault, but "supposed to" is exactly the assumption a panic handler
+     * cannot make — we are here because something already went wrong. Reading
+     * it as the first statement costs one instruction and makes the number
+     * trustworthy no matter what the rest of this function does. It is only
+     * MEANINGFUL for vector 14; harmless, and reported as such, otherwise. */
+    uint64_t cr2;
+    __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+    const int is_pf = (r->vector == 14);
+
     /* Did the fault come from RING 3? In long mode every interrupt pushes
      * CS, and a user code selector has RPL 3. If so, this is a misbehaving
      * USER program (bad pointer, privileged instruction, divide-by-zero,
@@ -276,6 +399,19 @@ void isr_handler(struct registers *r) {
         serial_puts_x("\n[ring3 fault] ");
         serial_puts_x(exception_name((uint32_t)r->vector));
         serial_puts_x(" from user task - killing it, kernel survives\n");
+        /* WHERE it faulted, and why. A user program that dies is the normal,
+         * designed outcome of ring-3 isolation, but "it died" is not enough to
+         * fix the program — the address it touched and the reason it was
+         * refused are, and both were being thrown away. */
+        serial_puts_x("              RIP = ");
+        serial_put_hex64_x(r->rip);
+        if (is_pf) {
+            serial_puts_x(", CR2 = ");
+            serial_put_hex64_x(cr2);
+            serial_puts_x("\n              ");
+            put_pf_reason(r->error_code);
+        }
+        serial_puts_x("\n");
 
         /* One line, six calls — lock the run so the shell can't interleave
          * with the kill notice, and so the red doesn't leak onto someone
@@ -290,6 +426,14 @@ void isr_handler(struct registers *r) {
         console_puts(task_current_name());
         console_puts("' killed: ");
         console_puts(exception_name((uint32_t)r->vector));
+        /* The faulting address on screen too. Somebody running a program they
+         * wrote wants to know which pointer was bad without going to find the
+         * serial log — and on a machine booted from a USB stick there IS no
+         * serial log. */
+        if (is_pf) {
+            console_puts(" at ");
+            console_put_hex64(cr2);
+        }
         console_puts(" (ring-3 isolation held)\n");
         console_set_color(0xFFFFFFu);
         console_unlock(cf);
@@ -306,6 +450,22 @@ void isr_handler(struct registers *r) {
     serial_puts_x(exception_name((uint32_t)r->vector));
     serial_puts_x("\nerror   = ");
     serial_put_hex64_x(r->error_code);
+    /* CR2 and the error code in words, right at the top where a reader looks
+     * first. For a #PF this pair is the diagnosis; everything below it is
+     * supporting detail. For every other vector CR2 holds whatever the last
+     * page fault left there, so it is printed as "(stale)" rather than
+     * omitted — a number that is there and labelled wrong wastes an hour, and
+     * a number that is missing makes people wonder if the handler ran. */
+    if (is_pf) {
+        serial_puts_x("\nCR2     = ");
+        serial_put_hex64_x(cr2);
+        serial_puts_x("   <- the address that faulted\nreason  = ");
+        put_pf_reason(r->error_code);
+    } else {
+        serial_puts_x("\nCR2     = ");
+        serial_put_hex64_x(cr2);
+        serial_puts_x("   (stale - this is not a page fault)");
+    }
     serial_puts_x("\nRIP     = ");
     serial_put_hex64_x(r->rip);
     serial_puts_x("\nCS      = ");
@@ -322,7 +482,30 @@ void isr_handler(struct registers *r) {
     serial_put_hex64_x(r->rcx);
     serial_puts_x("\nRDX     = ");
     serial_put_hex64_x(r->rdx);
-    serial_puts_x("\n--- halt ---\n");
+
+    /* The stack. RIP says which function died; these say who called it, and
+     * on a kernel with no debugger that chain IS the diagnosis. Return
+     * addresses look like 0x00000000001xxxxx here — the kernel loads at 1 MiB
+     * — so they stand out from data by eye.
+     *
+     * Each qword is validated before it is read, so a trashed RSP prints
+     * "unreadable" instead of double-faulting and taking the whole panic with
+     * it. The address is shown on every line: the point is to be able to tell
+     * WHERE it stopped being readable. */
+    serial_puts_x("\nstack at RSP:\n");
+    for (int i = 0; i < PANIC_STACK_WORDS; i++) {
+        uint64_t a = r->rsp + (uint64_t)i * 8;
+        int ok = 0;
+        uint64_t v = peek_qword(a, &ok);
+        serial_puts_x("  [");
+        serial_put_hex64_x(a);
+        serial_puts_x("] = ");
+        if (ok) serial_put_hex64_x(v);
+        else    serial_puts_x("<unreadable - not mapped, or RSP is bad>");
+        serial_puts_x("\n");
+        if (!ok) break;        /* nothing above a hole is worth printing */
+    }
+    serial_puts_x("--- halt ---\n");
 
     /* Then framebuffer panic screen. */
     if (fb_present_x()) {
@@ -337,34 +520,84 @@ void isr_handler(struct registers *r) {
         int s = 2;
         int rowh = FONT_HEIGHT * s + 4;
 
+        int row = 0;
         fb_puts_x(60, sy,                  "vector:", COL_PANIC_ACC, s);
         fb_puts_x(220, sy,                 exception_name((uint32_t)r->vector), COL_WHITE, s);
 
-        fb_puts_x(60, sy + rowh,           "error:",  COL_PANIC_ACC, s);
-        fb_put_hex64_x(220, sy + rowh,     r->error_code, COL_WHITE, s);
+        row++;
+        fb_puts_x(60, sy + rowh*row,       "error:",  COL_PANIC_ACC, s);
+        fb_put_hex64_x(220, sy + rowh*row, r->error_code, COL_WHITE, s);
 
-        fb_puts_x(60, sy + rowh*2,         "RIP:",    COL_PANIC_ACC, s);
-        fb_put_hex64_x(220, sy + rowh*2,   r->rip, COL_WHITE, s);
+        /* CR2 goes HERE, second, above RIP — on a page fault it is the number
+         * the person photographing this screen actually needs. Only shown for
+         * vector 14; on any other vector it holds a leftover from some earlier
+         * fault and putting that on screen would send someone chasing an
+         * address that has nothing to do with the crash. */
+        if (is_pf) {
+            row++;
+            fb_puts_x(60, sy + rowh*row,       "CR2:",  COL_PANIC_ACC, s);
+            fb_put_hex64_x(220, sy + rowh*row, cr2, COL_WHITE, s);
+        }
 
-        fb_puts_x(60, sy + rowh*3,         "RSP:",    COL_PANIC_ACC, s);
-        fb_put_hex64_x(220, sy + rowh*3,   r->rsp, COL_WHITE, s);
+        row++;
+        fb_puts_x(60, sy + rowh*row,       "RIP:",    COL_PANIC_ACC, s);
+        fb_put_hex64_x(220, sy + rowh*row, r->rip, COL_WHITE, s);
 
-        fb_puts_x(60, sy + rowh*4,         "RFLAGS:", COL_PANIC_ACC, s);
-        fb_put_hex64_x(220, sy + rowh*4,   r->rflags, COL_WHITE, s);
+        row++;
+        fb_puts_x(60, sy + rowh*row,       "RSP:",    COL_PANIC_ACC, s);
+        fb_put_hex64_x(220, sy + rowh*row, r->rsp, COL_WHITE, s);
 
-        fb_puts_x(60, sy + rowh*5,         "RAX:",    COL_PANIC_ACC, s);
-        fb_put_hex64_x(220, sy + rowh*5,   r->rax, COL_WHITE, s);
+        row++;
+        fb_puts_x(60, sy + rowh*row,       "RFLAGS:", COL_PANIC_ACC, s);
+        fb_put_hex64_x(220, sy + rowh*row, r->rflags, COL_WHITE, s);
 
-        fb_puts_x(60, sy + rowh*6,         "RBX:",    COL_PANIC_ACC, s);
-        fb_put_hex64_x(220, sy + rowh*6,   r->rbx, COL_WHITE, s);
+        row++;
+        fb_puts_x(60, sy + rowh*row,       "RAX:",    COL_PANIC_ACC, s);
+        fb_put_hex64_x(220, sy + rowh*row, r->rax, COL_WHITE, s);
 
-        fb_puts_x(60, sy + rowh*7,         "RCX:",    COL_PANIC_ACC, s);
-        fb_put_hex64_x(220, sy + rowh*7,   r->rcx, COL_WHITE, s);
+        row++;
+        fb_puts_x(60, sy + rowh*row,       "RBX:",    COL_PANIC_ACC, s);
+        fb_put_hex64_x(220, sy + rowh*row, r->rbx, COL_WHITE, s);
 
-        fb_puts_x(60, sy + rowh*8,         "RDX:",    COL_PANIC_ACC, s);
-        fb_put_hex64_x(220, sy + rowh*8,   r->rdx, COL_WHITE, s);
+        row++;
+        fb_puts_x(60, sy + rowh*row,       "RCX:",    COL_PANIC_ACC, s);
+        fb_put_hex64_x(220, sy + rowh*row, r->rcx, COL_WHITE, s);
+
+        row++;
+        fb_puts_x(60, sy + rowh*row,       "RDX:",    COL_PANIC_ACC, s);
+        fb_put_hex64_x(220, sy + rowh*row, r->rdx, COL_WHITE, s);
 
         uint32_t fy = fb_height_x() - FONT_HEIGHT*2 - 20;
+
+        /* ── the stack, in a 4-wide grid at scale 1 ──
+         *
+         * Scale 1 and four columns because of WIDTH, not taste. A 64-bit hex
+         * number at scale 2 is 16 chars * 16 px = 256 px, so eight of them
+         * down the left column needs vertical room this screen does not have
+         * at 800x600 — the footer would be overwritten. At scale 1 each cell
+         * is 128 px of digits in a 180 px column, so four columns end at
+         * 60 + 540 + 128 = 728 px and fit inside the narrowest mode the
+         * kernel will accept. Two rows of four is the whole dump.
+         *
+         * Clipped by HEIGHT too: nothing is drawn that would land on or below
+         * the footer. The serial log always has all eight either way, so a
+         * short screen loses nothing that is not recorded elsewhere. */
+        uint32_t stack_y = sy + rowh*(row + 1) + 8;
+        int rowh1 = FONT_HEIGHT + 4;
+        if (stack_y + (uint32_t)(rowh1 * 3) < fy) {
+            fb_puts_x(60, stack_y, "stack at RSP (who called the code at RIP):",
+                      COL_PANIC_ACC, 1);
+            for (int i = 0; i < PANIC_STACK_WORDS; i++) {
+                uint32_t cx = 60 + (uint32_t)(i % 4) * 180;
+                uint32_t cy = stack_y + (uint32_t)(1 + i / 4) * (uint32_t)rowh1;
+                if (cy + (uint32_t)rowh1 >= fy) break;
+                int ok = 0;
+                uint64_t v = peek_qword(r->rsp + (uint64_t)i * 8, &ok);
+                if (ok) fb_put_hex64_x(cx, cy, v, COL_WHITE, 1);
+                else    fb_puts_x(cx, cy, "unreadable", COL_ICE, 1);
+            }
+        }
+
         fb_puts_x(60, fy, "system halted - power-cycle to recover",
                   COL_ICE, 2);
     }

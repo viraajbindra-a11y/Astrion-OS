@@ -336,9 +336,39 @@ static void cmd_tick(int argc, char **argv) {
     console_puts(")\n");
 }
 
+/* An address that is canonical, far above anything this kernel maps, and
+ * 8-byte aligned. Reading it is a clean #PF with a perfectly good stack —
+ * which is the shape of almost every real kernel page fault, and the shape
+ * the panic handler could not be tested against until now.
+ *
+ * 0x0000_7000_0000_0000 is 112 TiB: inside the lower canonical half (so it is
+ * a #PF and not a #GP), and above the 512 GiB the boot code identity-maps even
+ * on the widest mapping it builds. */
+#define PANIC_PF_ADDR 0x0000700000000000ull
+
 static void cmd_panic(int argc, char **argv) {
-    (void)argc; (void)argv;
     console_set_color(COL_PROMPT);
+
+    /* `panic pf` exists because a panic handler nobody can trigger is a panic
+     * handler nobody has tested. int $3 is vector 3 and leaves CR2 holding
+     * whatever an older fault put there, so it exercises everything about the
+     * screen EXCEPT the one thing a page fault is read for. This reaches the
+     * vector-14 path on purpose, from ring 0, with a known address — so a test
+     * can check that the CR2 the kernel prints is the address it was told to
+     * touch, which no amount of hardcoding inside the handler can fake. */
+    if (argc >= 2 && streq(argv[1], "pf")) {
+        console_puts("touching an unmapped kernel address - see panic screen...\n");
+        /* volatile and the result consumed, so no optimiser decides a load
+         * nobody reads can be deleted. */
+        uint64_t sink = *(volatile uint64_t *)(uintptr_t)PANIC_PF_ADDR;
+        /* Unreachable. If it ever runs, the fault did NOT happen and that is
+         * itself the finding — say so rather than returning quietly. */
+        console_puts("panic: that address was readable?! value = ");
+        console_put_hex64(sink);
+        console_putchar('\n');
+        return;
+    }
+
     console_puts("triggering int $3 - see panic screen...\n");
     __asm__ volatile("int $3");
 }
