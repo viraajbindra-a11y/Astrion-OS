@@ -382,6 +382,27 @@ iso-grub: kernel-mb2
 	@if [ -n "$(TOK)" ]; then \
 	    echo "  module2 /boot/$(TOK_NAME) $(TOK_NAME)" >> $(BUILD_DIR)/iso-grub/boot/grub/grub.cfg; \
 	fi
+	# gfxpayload, and it has to come AFTER the multiboot2 line.
+	#
+	# fb_validate() in src/kernel_mb2.c refuses anything that is not 32 bpp,
+	# because every painter in this kernel writes uint32_t. A machine whose
+	# GRUB picks 800x600x24 therefore gets no desktop: serial output and a
+	# black screen, which is the worst first impression this project can make
+	# on somebody else's laptop.
+	#
+	# boot/multiboot2.S asks for depth 32 and GRUB IGNORES IT - measured, not
+	# assumed; GRUB only honours a depth when the tag also names a width and a
+	# height, and otherwise sets gfxpayload to "auto", overwriting whatever
+	# grub.cfg had set. Setting it again AFTER `multiboot2` survives, because
+	# the mode is not chosen until `boot`. Proved by booting an ISO whose only
+	# difference was this line and watching the kernel report 800x600 @ 24 bpp.
+	#
+	# The list is tried left to right. Widest first so a machine that can do
+	# better does, 1024x768x32 because it is the mode every VBE BIOS has ever
+	# had, 800x600x32 as the floor, and `auto` last - that is today's
+	# behaviour, so nothing is worse than before even in the worst case.
+	@echo '  set gfxpayload=1280x800x32,1280x1024x32,1024x768x32,1280x720x32,800x600x32,auto' \
+	                                                    >> $(BUILD_DIR)/iso-grub/boot/grub/grub.cfg
 	@echo '  boot'                                      >> $(BUILD_DIR)/iso-grub/boot/grub/grub.cfg
 	@echo '}'                                           >> $(BUILD_DIR)/iso-grub/boot/grub/grub.cfg
 	grub-mkrescue -o $(BUILD_DIR)/astrion-grub.iso $(BUILD_DIR)/iso-grub
@@ -585,8 +606,13 @@ ui-test: $(BUILD_DIR)/kernel_mb2.elf
 	    echo "FAIL: no grub-mkrescue (tried i686-elf-grub-mkrescue and grub-mkrescue)"; exit 1; }
 	@mkdir -p $(BUILD_DIR)/iso-grub/boot/grub
 	@cp $(BUILD_DIR)/kernel_mb2.elf $(BUILD_DIR)/iso-grub/boot/
+	# THIS IS THE grub.cfg A STRANGER DOWNLOADS. release-os.yml publishes
+	# build/astrion-ui.iso, which is built right here, so the gfxpayload list
+	# below is the one that decides whether somebody else's machine shows a
+	# desktop or a black screen. Keep it identical to the `iso-grub` target's
+	# - see the long comment there for why it cannot live in multiboot2.S.
 	@[ -f $(BUILD_DIR)/iso-grub/boot/grub/grub.cfg ] || printf \
-	    'set timeout=0\nset default=0\nmenuentry "Astrion v2.0 (multiboot2)" {\n  multiboot2 /boot/kernel_mb2.elf\n  boot\n}\n' \
+	    'set timeout=0\nset default=0\nmenuentry "Astrion v2.0 (multiboot2)" {\n  multiboot2 /boot/kernel_mb2.elf\n  set gfxpayload=1280x800x32,1280x1024x32,1024x768x32,1280x720x32,800x600x32,auto\n  boot\n}\n' \
 	    > $(BUILD_DIR)/iso-grub/boot/grub/grub.cfg
 	@$(GRUB_MKRESCUE) -o $(BUILD_DIR)/astrion-ui.iso $(BUILD_DIR)/iso-grub >/dev/null 2>&1
 	python3 tools/uitest.py $(BUILD_DIR)/astrion-ui.iso $(BUILD_DIR)/uitest
@@ -595,6 +621,13 @@ ui-test: $(BUILD_DIR)/kernel_mb2.elf
 	# must still load. Builds three tiny ISOs from generated blobs (no model,
 	# no tiktoken) and reads the serial line. See tools/vocab_test.py.
 	python3 tools/vocab_test.py $(BUILD_DIR)/kernel_mb2.elf ui $(BUILD_DIR)/uitest
+	# ...and the other one: a machine whose bootloader picks 800x600x24 gets
+	# no desktop, because fb_validate() refuses anything but 32 bpp. That has
+	# to be checked by BOOTING at more than one mode, and forcing a mode means
+	# an ISO per mode. Checks the shipped ISO, a second resolution, and - the
+	# row that makes the others mean something - that 24 bpp is refused out
+	# loud rather than painted on. See tools/fb_test.py.
+	python3 tools/fb_test.py $(BUILD_DIR)/astrion-ui.iso ui $(BUILD_DIR)/uitest
 
 .PHONY: test ui-test
 

@@ -40,18 +40,47 @@ multiboot_header_start:
     .long multiboot_header_end - multiboot_header_start /* header length */
     .long -(0xe85250d6 + 0 + (multiboot_header_end - multiboot_header_start))
 
-    /* Framebuffer request tag (type 5). Asks GRUB for a linear graphical
-     * framebuffer instead of text mode. Width/height/depth = 0 means
-     * "any reasonable mode" — GRUB picks. With this, GRUB will include
-     * a type-8 framebuffer info tag pointing at the actual base address.
-     * 8-byte aligned. */
+    /* Framebuffer request tag (type 5). Asks the bootloader for a linear
+     * graphical framebuffer instead of text mode, and it is what makes the
+     * loader include a type-8 info tag with the real base address.
+     *
+     * DEPTH 32, NOT 0. src/kernel_mb2.c fb_validate() refuses anything that
+     * is not 32 bits per pixel — every painter in this kernel writes
+     * uint32_t — so a machine whose loader hands us 24 bpp gets no desktop at
+     * all: serial output and a black screen. Asking for 0 meant "any
+     * reasonable mode", which on somebody else's hardware includes the one
+     * mode we cannot use. Width and height stay 0 on purpose: the kernel is
+     * happy at any size, and claiming to need a particular one would make us
+     * refuse machines that are perfectly fine.
+     *
+     * READ THIS BEFORE "SIMPLIFYING" THE gfxpayload LINE IN THE Makefile.
+     * GRUB IGNORES THIS FIELD ON ITS OWN. Measured, not assumed: GRUB 2.12
+     * builds its mode string from the tag and only includes a depth when all
+     * THREE of width, height and depth are non-zero — otherwise it sets
+     * gfxpayload to the single word "auto" and overwrites whatever grub.cfg
+     * had put there. Probed by printing $gfxpayload from a menuentry either
+     * side of the `multiboot2` command:
+     *
+     *   depth 0,  grub.cfg said 800x600x24 -> AFTER multiboot2: auto
+     *   depth 32, grub.cfg said 800x600x24 -> AFTER multiboot2: auto
+     *
+     * So this tag is the honest statement of what the kernel requires, and it
+     * is honoured by a loader that reads it — but the thing that actually
+     * gets GRUB to pick a 32-bpp mode is the ordered gfxpayload list the
+     * Makefile writes AFTER the multiboot2 command, where it survives. Both
+     * are needed. Deleting either one puts us back to a black screen on a
+     * machine whose default mode is 24 bpp.
+     *
+     * flags bit 0 = optional, and it stays set: a machine that genuinely
+     * cannot give us a framebuffer must still boot to a serial console rather
+     * than have GRUB refuse to start the kernel. 8-byte aligned. */
     .align 8
     .word 5                                 /* type: framebuffer request */
     .word 1                                 /* flags: 1 = optional */
     .long 20                                /* size */
-    .long 0                                 /* preferred width */
-    .long 0                                 /* preferred height */
-    .long 0                                 /* preferred depth */
+    .long 0                                 /* preferred width  - no opinion */
+    .long 0                                 /* preferred height - no opinion */
+    .long 32                                /* preferred depth  - REQUIRED   */
 
     /* End tag (required). 8-byte aligned. */
     .align 8
