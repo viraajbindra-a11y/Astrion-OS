@@ -234,6 +234,43 @@ static int console_rect_occluded(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
     return 0;
 }
 
+/* These two live down in the System Monitor's section (one formatter for the
+ * whole file beats three), and the Editor's footer needs them up here. */
+static int str_app(char *d, int at, int cap, const char *s);
+static int num_app(char *d, int at, int cap, uint64_t v);
+
+/* ─── The scrollbar, shared ───
+ *
+ * Files drew one first; the Editor needs exactly the same object, so the rule
+ * lives here rather than being copied with slightly different numbers. A slim
+ * track on the right edge with a thumb sized to the fraction on screen: where
+ * you are and how much there is, in four pixels of width.
+ *
+ * The two apps differ in one deliberate way. Files only shows the bar when a
+ * folder overflows, because a short folder should look exactly as it always
+ * did. The Editor reserves the lane ALWAYS and draws a full-height thumb when
+ * the document fits — a document grows under your hands, and a lane appearing
+ * at line 19 would reflow every line you had already written. */
+#define SB_W        4u                /* scrollbar width                     */
+#define SB_GAP      5u                /* breathing room between rows and bar  */
+#define SB_LANE     (SB_W + SB_GAP)
+#define SB_MINTHUMB 24u               /* a thumb still visible in a huge dir  */
+
+/* Draw a vertical bar: track from (bx, ty) down `th` pixels, with a thumb
+ * covering `shown` of `total` units starting at `first`. total <= shown gives
+ * a full-height thumb, which is the honest picture of "this is all of it". */
+static void draw_scrollbar(uint32_t bx, uint32_t ty, uint32_t th,
+                           uint32_t first, uint32_t shown, uint32_t total) {
+    fb_rect_x(bx, ty, SB_W, th, AC_PANEL);                   /* track */
+    if (shown < 1) shown = 1;
+    uint32_t thumb = (total > shown) ? th * shown / total : th;
+    if (thumb < SB_MINTHUMB) thumb = SB_MINTHUMB;
+    if (thumb > th)          thumb = th;
+    uint32_t y = ty;
+    if (total > shown) y += first * (th - thumb) / (total - shown);
+    fb_rect_x(bx, y, SB_W, thumb, AC_MUTED);                 /* thumb */
+}
+
 /* ─── Editor state ─── */
 /* ed_name holds a PATH now, not a bare name (Files hands it a full one),
  * so both buffers are sized off FS_PATH_MAX. */
@@ -242,6 +279,176 @@ static char     ed_title[FS_PATH_MAX + 16];
 static uint8_t *ed_buf;
 static uint32_t ed_len, ed_cap, ed_cursor;
 static int      ed_copied;   /* raise a brief "copied" cue after Ctrl+C; any next key clears it */
+
+/* ─── Why this app has a scroll offset at all ───
+ *
+ * It did not, and that was the worst bug on the desktop. editor_draw() walked
+ * the buffer from byte 0 and stopped the moment a row fell past the footer, so
+ * on an 860x520 window the eighteenth line was the last one anybody ever saw.
+ * Type past it and the text you were typing did not appear — and because the
+ * caret is only painted when it lands on a drawn row, the caret snapped back to
+ * the top-left corner of line 1 and stayed there.
+ *
+ * Nothing was lost: every byte was in the buffer and ESC still wrote all of it.
+ * But a person cannot know that. What they see is a text editor eating their
+ * work, and the rational response is to stop using it.
+ *
+ * So the view scrolls. ed_scroll is the first VISUAL row on screen (visual, not
+ * logical — a wrapped line is two rows and the view has to be able to stop
+ * between them), and it is reconciled to the caret on every paint rather than
+ * nudged by the key handlers. That is the same discipline files_ensure_visible
+ * keeps, and for the same reason: however the cursor got where it is — arrowed,
+ * typed, clicked, pasted, undone — the view owes it one rule, not six. */
+static uint32_t ed_scroll;
+
+/* The column Up/Down aim for. Walking down past a short line and back should
+ * return to where you started, so the goal is remembered from the last move
+ * that was ABOUT a column, and only those moves reset it. */
+static uint32_t ed_goal;
+
+/* Unsaved work, and what the last save actually achieved. The Editor used to
+ * write on ESC and say nothing, which is two separate silences: you cannot tell
+ * whether you have unsaved changes, and you cannot tell whether a save reached
+ * the disk or only the RAM tree because no disk is attached. The footer says
+ * both, in words. */
+static int ed_dirty;
+static int ed_saved;    /* 0 = not saved yet, 1 = on disk, 2 = in memory only */
+
+/* Ctrl+S and Ctrl+Z are not in kbd.h yet (kbd.c is koa's file and the chord
+ * table lives there). The handlers are written anyway against the classic
+ * control codes, so the day the scancodes land the keys simply start working.
+ * Until then the footer offers the same two actions as buttons you can click,
+ * and — the part that matters — it advertises ONLY the one that works. A hint
+ * naming a key that does nothing is worse than no hint. */
+#ifndef KEY_CTRL_S
+#define KEY_CTRL_S ((char)0x13)   /* DC3 */
+#endif
+#ifndef KEY_CTRL_Z
+#define KEY_CTRL_Z ((char)0x1A)   /* SUB */
+#endif
+
+/* ─── Undo ───
+ *
+ * A stack of edits, each one small enough to invert: an insert is undone by
+ * deleting what it added, a delete by putting the bytes back. The bytes that
+ * deletes have to remember live in one arena used as a stack alongside the
+ * records, which is why dropping the oldest record and popping the newest are
+ * both a subtraction rather than an allocator.
+ *
+ * Runs coalesce. Typing "hello" is one record, not five, and five backspaces
+ * are one record, because "undo" means "undo what I just did" and nobody counts
+ * their keystrokes. A paste is one record for the same reason.
+ *
+ * It is bounded and it says so by behaviour: past 64 edits or 1 KB of deleted
+ * text the oldest record falls off the bottom. That is a real limit, and the
+ * alternative — an unbounded history in a kernel with a fixed heap — is a limit
+ * too, just one that arrives as an out-of-memory instead of a forgotten edit. */
+#define ED_UNDO_MAX   64
+#define ED_UNDO_TEXT  1024u
+enum { EU_INS = 0, EU_DEL };
+struct ed_urec { uint8_t op; uint32_t pos, len, toff; };
+static struct ed_urec ed_u[ED_UNDO_MAX];
+static uint8_t  ed_utext[ED_UNDO_TEXT];
+static int      ed_un;        /* records held        */
+static uint32_t ed_utop;      /* bytes used in ed_utext */
+
+/* "Start a new record, whatever is on the stack." Set after Enter, after any
+ * cursor move and after an undo — the three moments a person stops thinking of
+ * what comes next as part of what came before.
+ *
+ * It exists because coalescing without it was wrong in a way only a booted
+ * machine showed: typing two lines and pressing Undo erased BOTH, because the
+ * newline's own insert satisfied the "begins where the last one ended" test and
+ * glued the whole session into one record. Undo has to mean "the thing I just
+ * did", and a line is the unit of that. */
+static int      ed_ubreak;
+
+static void ed_undo_reset(void) { ed_un = 0; ed_utop = 0; ed_ubreak = 1; }
+
+/* Forget the oldest edit. Its bytes are at the BOTTOM of the arena (records
+ * append in order and only ever leave from one end or the other), so freeing
+ * them is a slide and a fix-up of the offsets above. */
+static void ed_undo_drop_oldest(void) {
+    if (ed_un <= 0) return;
+    uint32_t freed = (ed_u[0].op == EU_DEL) ? ed_u[0].len : 0;
+    for (uint32_t i = freed; i < ed_utop; i++) ed_utext[i - freed] = ed_utext[i];
+    ed_utop -= freed;
+    for (int i = 1; i < ed_un; i++) {
+        ed_u[i - 1] = ed_u[i];
+        if (ed_u[i - 1].op == EU_DEL) ed_u[i - 1].toff -= freed;
+    }
+    ed_un--;
+}
+
+/* Called AFTER len bytes were inserted at pos. */
+static void ed_note_insert(uint32_t pos, uint32_t len) {
+    if (len == 0) return;
+    if (ed_un > 0 && !ed_ubreak) {
+        struct ed_urec *l = &ed_u[ed_un - 1];
+        if (l->op == EU_INS && l->pos + l->len == pos) { l->len += len; return; }
+    }
+    while (ed_un >= ED_UNDO_MAX) ed_undo_drop_oldest();
+    ed_u[ed_un].op = EU_INS; ed_u[ed_un].pos = pos;
+    ed_u[ed_un].len = len;   ed_u[ed_un].toff = 0;
+    ed_un++;
+    ed_ubreak = 0;
+}
+
+/* Called BEFORE len bytes at pos are removed — s must still point at them. */
+static void ed_note_delete(uint32_t pos, const uint8_t *s, uint32_t len) {
+    if (len == 0 || len > ED_UNDO_TEXT) return;   /* bigger than the arena: remember nothing rather than half */
+    if (ed_un > 0 && !ed_ubreak) {
+        struct ed_urec *l = &ed_u[ed_un - 1];
+        /* Backspace walking leftwards: the new bytes belong in FRONT of the
+         * ones already recorded, so the run reads back in document order. */
+        if (l->op == EU_DEL && l->pos == pos + len &&
+            l->toff + l->len == ed_utop && ed_utop + len <= ED_UNDO_TEXT) {
+            for (uint32_t i = l->len; i > 0; i--)
+                ed_utext[l->toff + i - 1 + len] = ed_utext[l->toff + i - 1];
+            for (uint32_t i = 0; i < len; i++) ed_utext[l->toff + i] = s[i];
+            l->pos = pos; l->len += len; ed_utop += len;
+            return;
+        }
+    }
+    while (ed_un >= ED_UNDO_MAX || ed_utop + len > ED_UNDO_TEXT) {
+        if (ed_un == 0) return;
+        ed_undo_drop_oldest();
+    }
+    ed_u[ed_un].op = EU_DEL; ed_u[ed_un].pos = pos;
+    ed_u[ed_un].len = len;   ed_u[ed_un].toff = ed_utop;
+    for (uint32_t i = 0; i < len; i++) ed_utext[ed_utop + i] = s[i];
+    ed_utop += len;
+    ed_un++;
+    ed_ubreak = 0;
+}
+
+/* Roll the top edit back. 1 if anything happened — the caller only repaints
+ * and only flashes the cue when it did, so an empty history is silent rather
+ * than pretending. */
+static int ed_undo_pop(void) {
+    if (!ed_buf || ed_un <= 0) return 0;
+    struct ed_urec *r = &ed_u[ed_un - 1];
+    uint32_t p = r->pos, n = r->len;
+    if (r->op == EU_INS) {
+        if (p > ed_len) n = 0;
+        else if (p + n > ed_len) n = ed_len - p;
+        for (uint32_t i = p; i + n < ed_len; i++) ed_buf[i] = ed_buf[i + n];
+        ed_len -= n;
+        ed_cursor = p;
+    } else {
+        if (p > ed_len) p = ed_len;
+        if (ed_len + n + 1 > ed_cap) n = (ed_cap > ed_len + 1) ? ed_cap - ed_len - 1 : 0;
+        for (uint32_t i = ed_len; i > p; i--) ed_buf[i + n - 1] = ed_buf[i - 1];
+        for (uint32_t i = 0; i < n; i++) ed_buf[p + i] = ed_utext[r->toff + i];
+        ed_len += n;
+        ed_cursor = p + n;
+        ed_utop = r->toff;
+    }
+    ed_un--;
+    ed_ubreak = 1;
+    ed_dirty = 1;              /* conservative on purpose: an undone edit is still a change */
+    return 1;
+}
 
 /* Pin a possibly-relative name to the cwd AS IT IS RIGHT NOW. The editor
  * holds ed_name across many keystrokes and only writes it on ESC, so a
@@ -266,6 +473,8 @@ static void editor_open(const char *name) {
     ed_cap = 8192;
     ed_buf = (uint8_t *)kmalloc(ed_cap);
     ed_len = 0; ed_cursor = 0; ed_copied = 0;
+    ed_scroll = 0; ed_goal = 0; ed_dirty = 0; ed_saved = 0;
+    ed_undo_reset();
     abs_path_of((name && name[0]) ? name : "untitled.txt", ed_name, sizeof(ed_name));
     str_copy(ed_title, "Editor: ", sizeof(ed_title));
     /* append the name to the title */
@@ -282,14 +491,202 @@ static void editor_open(const char *name) {
         uint32_t k = n->size;
         if (k > ed_cap - 1) k = ed_cap - 1;
         for (uint32_t i = 0; i < k; i++) ed_buf[i] = n->data[i];
-        ed_len = k; ed_cursor = k;
+        ed_len = k; ed_cursor = 0;      /* open at the TOP, where a reader starts */
+        ed_saved = 1;                   /* what is on screen is what is on disk */
     }
 }
 
+/* Write the file and record what that actually achieved. fs_sync returning
+ * non-zero means the bytes are in the RAM tree and nowhere else — usually
+ * because no disk is attached — and the footer says exactly that instead of a
+ * green tick that is only two-thirds true. */
 static void editor_save(void) {
     if (!ed_buf) return;
     fs_write(ed_name, ed_buf, ed_len);
-    fs_sync();
+    ed_saved = (fs_sync() == 0) ? 1 : 2;
+    ed_dirty = 0;
+}
+
+/* ─── Editor geometry ───
+ * Every number the page needs, derived once from the content rect and the
+ * font. The painter, the hit test and the caret all read these, so there is
+ * one layout rather than three that agree today. */
+#define ED_CHIP_H  26u
+#define ED_FOOT_H  (ED_CHIP_H + 16u)   /* chip height plus 8px of air each side */
+#define ED_GUT_PAD 14u                 /* air between the line numbers and the rule */
+
+/* Y of the Editor's footer rule. The text, the caret and the "copied" chip all
+ * have to stay above it, so the arithmetic lives in one place instead of being
+ * repeated and drifting. Clamped rather than allowed to wrap: these are
+ * uint32_t and cy + ch - ED_FOOT_H underflows to a huge number in a very short
+ * window, which would put the rule off-screen and the text clip test
+ * permanently true. */
+static uint32_t ed_foot_y(void) {
+    if (ch < ED_FOOT_H) return cy;
+    return cy + ch - ED_FOOT_H;
+}
+static uint32_t ed_page_bot(void) {                 /* last y a glyph may touch */
+    uint32_t f = ed_foot_y();
+    return (f > cy + 4) ? f - 4 : cy;
+}
+static uint32_t ed_vis_rows(void) {
+    uint32_t bot = ed_page_bot();
+    if (bot <= cy + GH) return 1;
+    return (bot - cy - GH) / LINE + 1;
+}
+/* Logical lines — '\n' count plus one. The gutter is sized off this, not off
+ * the visual rows, because a wrapped line carries one number. */
+static uint32_t ed_lines(void) {
+    uint32_t n = 1;
+    for (uint32_t i = 0; i < ed_len; i++) if (ed_buf[i] == '\n') n++;
+    return n;
+}
+/* The gutter grows with the document instead of reserving four digits for a
+ * file that has eleven lines. Minimum two, so a one-line file still has a
+ * gutter wide enough to read as one. */
+static uint32_t ed_gut_w(void) {
+    uint32_t n = ed_lines(), d = 1;
+    while (n >= 10) { n /= 10; d++; }
+    if (d < 2) d = 2;
+    return d * GW + ED_GUT_PAD;
+}
+static uint32_t ed_text_x(void) { return cx + ed_gut_w(); }
+/* Columns of text that fit. The scrollbar lane is reserved unconditionally —
+ * see the note on SB_W above. */
+static uint32_t ed_cols(void) {
+    uint32_t g = ed_gut_w() + SB_LANE;
+    if (cw <= g + GW) return 1;
+    return (cw - g) / GW;
+}
+
+/* ─── The one walk ───
+ *
+ * Both of these step the buffer with exactly the rule the painter uses, so a
+ * caret, a click and a glyph can never disagree about where a byte lives.
+ * ed_walk gives the cursor's visual row/column and the document's total rows;
+ * ed_index_of is its inverse, used by the arrow keys and the mouse. */
+static uint32_t ed_walk(uint32_t *crow, uint32_t *ccol) {
+    uint32_t cols = ed_cols(), row = 0, col = 0;
+    if (crow) *crow = 0;
+    if (ccol) *ccol = 0;
+    for (uint32_t i = 0; i <= ed_len; i++) {
+        if (col >= cols && (i == ed_len || ed_buf[i] != '\n')) { row++; col = 0; }
+        if (i == ed_cursor) { if (crow) *crow = row; if (ccol) *ccol = col; }
+        if (i == ed_len) break;
+        if (ed_buf[i] == '\n') { row++; col = 0; continue; }
+        col++;
+    }
+    return row + 1;
+}
+
+static uint32_t ed_index_of(uint32_t want_row, uint32_t want_col) {
+    uint32_t cols = ed_cols(), row = 0, col = 0, best = 0;
+    int on = 0;
+    for (uint32_t i = 0; i <= ed_len; i++) {
+        if (col >= cols && (i == ed_len || ed_buf[i] != '\n')) { row++; col = 0; }
+        if (row == want_row) {
+            if (!on) { on = 1; best = i; }
+            if (col <= want_col) best = i;      /* nearest gap at or before the column */
+            else return best;
+        } else if (row > want_row) {
+            return on ? best : i;
+        }
+        if (i == ed_len) break;
+        if (ed_buf[i] == '\n') { row++; col = 0; continue; }
+        col++;
+    }
+    return on ? best : ed_len;
+}
+
+/* Slide the view so the caret is on it. Reconciled from state on every paint
+ * rather than nudged by each key — see the note on ed_scroll. */
+static void ed_reconcile(uint32_t crow, uint32_t total, uint32_t vis) {
+    if (total <= vis) { ed_scroll = 0; return; }
+    if (crow < ed_scroll)          ed_scroll = crow;
+    if (crow >= ed_scroll + vis)   ed_scroll = crow - vis + 1;
+    if (ed_scroll > total - vis)   ed_scroll = total - vis;
+}
+
+/* ─── The footer ───
+ *
+ * Two real buttons, where you are, what state the file is in, and the keys.
+ * Left to right, because that is the order you need them in: the thing you can
+ * press, then the thing it would act on, then the thing to read if you are
+ * stuck.
+ *
+ * Undo and Save are chips rather than text because they are ACTIONS and this
+ * machine already has a shape for a pressable thing — the Settings chip, same
+ * radius, same panel fill. A dim chip is one that would do nothing right now:
+ * no history to undo, or no changes to save. That makes the pair double as the
+ * dirty indicator, which is why a lit Save is the first thing your eye lands on
+ * when you have typed something. */
+enum { EDB_UNDO = 0, EDB_SAVE, EDB_N };
+static const char *const ed_chip_label[EDB_N] = { "Undo", "Save" };
+
+static int ed_chip_rect(int i, uint32_t *rx, uint32_t *ry, uint32_t *rw, uint32_t *rh) {
+    if (i < 0 || i >= EDB_N || ch < ED_FOOT_H) return 0;
+    uint32_t x = cx;
+    for (int k = 0; k < i; k++) x += af_text_width(ed_chip_label[k], AF_REG13) + 24 + 8;
+    uint32_t w = af_text_width(ed_chip_label[i], AF_REG13) + 24;
+    if (x + w > cx + cw) return 0;
+    *rx = x; *ry = ed_foot_y() + (ED_FOOT_H - ED_CHIP_H) / 2; *rw = w; *rh = ED_CHIP_H;
+    return 1;
+}
+
+static void ed_draw_chip(int i, int live) {
+    uint32_t rx, ry, rw, rh;
+    if (!ed_chip_rect(i, &rx, &ry, &rw, &rh)) return;
+    ac_fill_round(rx, ry, rw, rh, 8, AC_PANEL);
+    if (live) ac_stroke_round(rx, ry, rw, rh, 8, AC_BORDER);
+    af_draw_center(rx + rw / 2, ry + (rh - (uint32_t)af_line_height(AF_REG13)) / 2,
+                   ed_chip_label[i], live ? AC_WHITE : AC_BORDER, AF_REG13);
+}
+
+static void editor_draw_footer(uint32_t crow, uint32_t ccol) {
+    uint32_t foot = ed_foot_y();
+    uint32_t lh   = (uint32_t)af_line_height(AF_REG13);
+    uint32_t fy   = foot + (ED_FOOT_H - lh) / 2;
+    fb_rect_x(cx, foot, cw, 1, AC_BORDER);
+    if (ch < ED_FOOT_H) return;
+
+    ed_draw_chip(EDB_UNDO, ed_un > 0);
+    ed_draw_chip(EDB_SAVE, ed_dirty);
+
+    /* Where the chips end is where the readout starts. */
+    uint32_t rx, ry, rw, rh, x = cx;
+    if (ed_chip_rect(EDB_N - 1, &rx, &ry, &rw, &rh)) x = rx + rw + 20;
+
+    /* "Ln 12, Col 7" — one-based, because a person counting lines starts at
+     * one and the gutter beside it says the same numbers. */
+    char pos[48]; int k = 0;
+    k = str_app(pos, k, (int)sizeof(pos), "Ln ");
+    k = num_app(pos, k, (int)sizeof(pos), (uint64_t)crow + 1);
+    k = str_app(pos, k, (int)sizeof(pos), ", Col ");
+    k = num_app(pos, k, (int)sizeof(pos), (uint64_t)ccol + 1);
+    (void)k;
+
+    const char *state = 0; uint32_t sink = AC_MUTED;
+    if (ed_dirty)            { state = "unsaved changes";        sink = settings_accent(); }
+    else if (ed_saved == 1)  { state = "saved to disk";          sink = AC_TEAL; }
+    else if (ed_saved == 2)  { state = "saved - no disk attached"; sink = AC_MUTED; }
+
+    /* The hint degrades instead of overhanging: full, then the one key nobody
+     * can guess, then nothing. Esc is last to go because Esc is the only key
+     * here with a consequence — it writes the file. */
+    const char *hint = "Ctrl+C copies a line   Ctrl+V pastes   Esc saves + closes";
+    uint32_t pw = af_text_width(pos, AF_REG13);
+    uint32_t sw = state ? af_text_width(state, AF_REG13) + 16 : 0;
+    uint32_t hw = af_text_width(hint, AF_REG13);
+    if (x + pw + sw + 24 + hw > cx + cw) {
+        hint = "Esc saves + closes";
+        hw = af_text_width(hint, AF_REG13);
+    }
+    if (x + pw + sw + 24 + hw > cx + cw) { state = 0; sw = 0; }
+    if (x + pw + 24 + hw > cx + cw)      { pw = 0; }
+
+    if (pw) af_draw(x, fy, pos, AC_MUTED, AF_REG13);
+    if (state) af_draw(x + pw + 16, fy, state, sink, AF_REG13);
+    if (cx + cw > hw) af_draw(cx + cw - hw, fy, hint, AC_MUTED, AF_REG13);
 }
 
 /* A calm "copied" chip in the bottom-right of the page — the one reassurance
@@ -300,19 +697,6 @@ static void editor_save(void) {
  * or nags: the next keystroke repaints the page without it. Teal is Astrion's
  * soft yes (the folder glyph, the prompt caret) — a quieter affirmative than
  * the loud blue accent, which is the right register for reassurance. */
-/* Y of the Editor's footer rule. Three things have to stay above it — the
- * text, the caret and the "copied" chip — so the arithmetic lives in one
- * place instead of being repeated and drifting. Clamped rather than allowed
- * to wrap: these are uint32_t, and cy + ch - lh - 8 underflows to a huge
- * number in a very short window, which would put the rule off-screen and the
- * text clip test permanently true. */
-static uint32_t ed_foot_y(void) {
-    uint32_t lh = (uint32_t)af_line_height(AF_REG13);
-    uint32_t fy = cy + ch;
-    if (fy < lh + 8 + cy) return cy;
-    return fy - lh - 8;
-}
-
 static void editor_draw_copied(void) {
     const char *msg = "copied";
     uint32_t tw = af_text_width(msg, AF_REG13);
@@ -321,11 +705,11 @@ static void editor_draw_copied(void) {
     uint32_t pw = edge + padx + tw + padx;
     uint32_t ph = pady + lh + pady;
     if (pw + margin > cw || ph + margin > ch) return;   /* tiny window: skip, never overhang */
-    uint32_t bx = cx + cw - pw - margin;
+    uint32_t bx = cx + cw - pw - margin - SB_LANE;
     /* Above the footer, not over it. This chip used to sit at the bottom of
-     * the content rect, which is exactly where the hint row now lives — the
-     * chip is a solid panel and would have covered the one line telling the
-     * user how to save. */
+     * the content rect, which is exactly where the footer now lives — the
+     * chip is a solid panel and would have covered the row telling the user
+     * how to save. */
     uint32_t foot = ed_foot_y();
     if (foot < cy + ph + margin) return;               /* no room: skip the cue */
     uint32_t by = foot - ph - margin;
@@ -334,106 +718,161 @@ static void editor_draw_copied(void) {
     af_draw(bx + edge + padx, by + pady, msg, AC_TEAL, AF_REG13);
 }
 
+/* One line number, right-aligned against the rule. The caret's own line is
+ * lifted to white and everything else sits at AC_BORDER: a gutter you can read
+ * when you look for it and cannot see when you are reading the text. A WRAPPED
+ * row carries no number at all, which is what makes the column mean "lines"
+ * rather than "rows that happen to be on screen". */
+static void ed_draw_gutnum(uint32_t vy, uint32_t line, int cont, int cur) {
+    if (cont) return;
+    char b[12]; int k = num_app(b, 0, (int)sizeof(b), (uint64_t)line); (void)k;
+    uint32_t w = af_text_width(b, AF_MONO);
+    uint32_t right = cx + ed_gut_w() - ED_GUT_PAD;
+    if (right < cx + w) return;
+    af_draw(right - w, vy, b, cur ? AC_WHITE : AC_BORDER, AF_MONO);
+}
+
 static void editor_draw(void) {
     fb_rect_x(cx, cy, cw, ch, AC_TERM_BG);
+    if (!ed_buf) { editor_draw_footer(0, 0); return; }
 
-    /* ─── the footer, and why an empty box was a bug and not just plain ───
-     *
-     * Every other app in this dock ends in a 1px rule with its keys under it.
-     * The Editor ended in nothing: an empty rectangle with a caret in it, no
-     * rule, no hint, no clue. A screenshot of it is indistinguishable from a
-     * window that failed to load.
-     *
-     * The part that made it worth fixing over anything cosmetic is that ESC
-     * SAVES. A person who cannot see that has to assume closing loses their
-     * typing, so the rational move is to never close the window — and the one
-     * feature the Editor exists for, writing a file that persists, is the one
-     * they never reach. Copy and paste were invisible for the same reason.
-     *
-     * Drawn FIRST so the text below is clipped to what is left, rather than
-     * drawn full-height and then painted over. */
-    const char *hint = "Ctrl+C copies a line   Ctrl+V pastes   Esc saves + closes";
-    uint32_t foot = ed_foot_y();
-    uint32_t fy   = foot + 8;
-    fb_rect_x(cx, foot, cw, 1, AC_BORDER);
-    uint32_t hw = af_text_width(hint, AF_REG13);
-    if (cw > hw) af_draw(cx + cw - hw, fy, hint, AC_MUTED, AF_REG13);
+    uint32_t crow, ccol;
+    uint32_t total = ed_walk(&crow, &ccol);
+    uint32_t vis   = ed_vis_rows();
+    ed_reconcile(crow, total, vis);
 
-    uint32_t bot = (foot > cy + 4) ? foot - 4 : cy;   /* text stops above the rule */
+    editor_draw_footer(crow, ccol);
 
-    uint32_t gx = cx, gy = cy, caret_x = cx, caret_y = cy;
+    uint32_t bot  = ed_page_bot();
+    uint32_t gutw = ed_gut_w();
+    uint32_t tx0  = cx + gutw;
+    uint32_t cols = ed_cols();
+
+    /* The gutter's rule: the same 1px AC_BORDER that frames every other app's
+     * header and footer, stood on its end. It is what stops the numbers from
+     * reading as part of the first word on the line. */
+    if (bot > cy) fb_rect_x(cx + gutw - ED_GUT_PAD / 2, cy, 1, bot - cy, AC_BORDER);
+
+    uint32_t row = 0, col = 0, line = 1;
+    uint32_t caret_x = tx0, caret_y = cy;
+    int      caret_on = 0;
+    uint32_t last = ed_scroll + vis;
+
+    if (ed_scroll == 0) ed_draw_gutnum(cy, 1, 0, crow == 0);
+
     for (uint32_t i = 0; i <= ed_len; i++) {
-        if (i < ed_len && ed_buf[i] != '\n' && gx + GW > cx + cw) { gx = cx; gy += LINE; }
-        if (i == ed_cursor) { caret_x = gx; caret_y = gy; }
+        if (col >= cols && (i == ed_len || ed_buf[i] != '\n')) {
+            row++; col = 0;
+            if (row >= last) break;
+            if (row >= ed_scroll)
+                ed_draw_gutnum(cy + (row - ed_scroll) * LINE, line, 1, row == crow);
+        }
+        if (i == ed_cursor && row >= ed_scroll && row < last) {
+            caret_x = tx0 + col * GW;
+            caret_y = cy + (row - ed_scroll) * LINE;
+            caret_on = 1;
+        }
         if (i == ed_len) break;
-        char c = ed_buf[i];
-        if (c == '\n') { gx = cx; gy += LINE; continue; }
-        if (gy + GH > bot) break;
-        char s[2] = { c, 0 };
-        af_draw(gx, gy, s, AC_WHITE, AF_MONO);
-        gx += GW;
+        if (ed_buf[i] == '\n') {
+            row++; col = 0; line++;
+            if (row >= last) break;
+            if (row >= ed_scroll)
+                ed_draw_gutnum(cy + (row - ed_scroll) * LINE, line, 0, row == crow);
+            continue;
+        }
+        if (row >= ed_scroll) {
+            char s[2] = { (char)ed_buf[i], 0 };
+            af_draw(tx0 + col * GW, cy + (row - ed_scroll) * LINE, s, AC_WHITE, AF_MONO);
+        }
+        col++;
     }
-    if (caret_y + GH <= bot)
+
+    if (caret_on && caret_y + GH <= bot)
         fb_rect_x(caret_x, caret_y, 2, GH, settings_accent());   /* text caret */
+
+    /* The lane on the right: where you are in the document and how much of it
+     * there is. Always present — see SB_W. */
+    if (bot > cy)
+        draw_scrollbar(cx + cw - SB_W, cy, bot - cy, ed_scroll, vis, total);
+
     if (ed_copied) editor_draw_copied();
 }
 
-/* Where in the buffer is (mx, my)?
- *
- * The same walk editor_draw() paints with -- one pass, same wrap rule, same
- * stop at the footer -- because a caret that lands anywhere except under the
- * pointer is worse than no mouse at all. Returns the insertion point: the
- * nearest gap between characters, so clicking the right half of a glyph puts
- * the caret after it, which is what every text field does and what the eye
- * expects when you click at the end of a word.
- *
- * Clicking below the last line lands at the end of the text, and clicking
- * past the end of a line lands at that line's end -- both are what the
- * pointer is pointing AT, since the space past a line is not in the buffer. */
+/* Where in the buffer is (mx, my)? Straight arithmetic now that rows and
+ * columns are the model: the painter puts row r at cy + (r - ed_scroll)*LINE
+ * and column c at tx0 + c*GW, so the hit test is that, inverted. Half a cell of
+ * rounding on the column means clicking the right half of a glyph puts the
+ * caret after it, which is what every text field does and what the eye expects
+ * at the end of a word. */
 static uint32_t editor_index_at(int mx, int my) {
     if (!ed_buf) return 0;
-    uint32_t foot = ed_foot_y();
-    uint32_t bot  = (foot > cy + 4) ? foot - 4 : cy;
-    uint32_t gx = cx, gy = cy;
-    uint32_t best = ed_len;                  /* nothing hit: the very end */
-    int      best_row = -1;
-    for (uint32_t i = 0; i <= ed_len; i++) {
-        if (i < ed_len && ed_buf[i] != '\n' && gx + GW > cx + cw) { gx = cx; gy += LINE; }
-        if (gy + GH > bot) break;            /* past what is drawn */
-        /* The row the pointer is on: remember the best gap on it. A click
-         * above the first drawn row lands at its start (best stays unset
-         * until a row matches, and row 0 is the first tested). */
-        if (my >= (int)gy && my < (int)(gy + LINE)) {
-            if (best_row < 0 || mx >= (int)(gx + GW / 2)) {
-                best = (mx >= (int)(gx + GW / 2) && i < ed_len && ed_buf[i] != '\n')
-                       ? i + 1 : i;
-                best_row = 1;
-            }
-        } else if (best_row > 0) {
-            break;                            /* we have left the clicked row */
-        } else if (my < (int)gy) {
-            return i;                         /* clicked above the text */
-        }
-        if (i == ed_len) break;
-        if (ed_buf[i] == '\n') { gx = cx; gy += LINE; continue; }
-        gx += GW;
+    uint32_t vis = ed_vis_rows(), cols = ed_cols();
+    int tx0 = (int)ed_text_x();
+    int r = ((int)my - (int)cy) / (int)LINE;
+    if (r < 0) r = 0;
+    if (r > (int)vis - 1) r = (int)vis - 1;
+    int c = (mx - tx0 + (int)GW / 2) / (int)GW;
+    if (c < 0) c = 0;
+    if (c > (int)cols) c = (int)cols;
+    return ed_index_of(ed_scroll + (uint32_t)r, (uint32_t)c);
+}
+
+/* Pressing a footer chip. Returns 1 if the click landed on one, so the caller
+ * knows not to also move the caret. A dim chip still swallows the click —
+ * pressing a disabled button should do nothing, not something else. */
+static int editor_chip_click(int mx, int my) {
+    for (int i = 0; i < EDB_N; i++) {
+        uint32_t rx, ry, rw, rh;
+        if (!ed_chip_rect(i, &rx, &ry, &rw, &rh)) continue;
+        if (mx < (int)rx || mx >= (int)(rx + rw)) continue;
+        if (my < (int)ry || my >= (int)(ry + rh)) continue;
+        if (i == EDB_UNDO && ed_un > 0) ed_undo_pop();
+        if (i == EDB_SAVE && ed_dirty)  editor_save();
+        ed_copied = 0;
+        editor_draw();
+        return 1;
     }
-    return (best > ed_len) ? ed_len : best;
+    return 0;
 }
 
 static void editor_click(int mx, int my) {
     if (!ed_buf) return;
-    if (my >= (int)ed_foot_y()) return;       /* the hint row is not the page */
+    if (my >= (int)ed_foot_y()) { editor_chip_click(mx, my); return; }
     ed_copied = 0;                            /* any action clears the cue */
     ed_cursor = editor_index_at(mx, my);
+    { uint32_t r, c; ed_walk(&r, &c); ed_goal = c; }
+    ed_ubreak = 1;
     editor_draw();
+}
+
+/* Move the caret one visual row and keep the column you were aiming for. */
+static void editor_vmove(int dy) {
+    uint32_t crow, ccol, total = ed_walk(&crow, &ccol);
+    (void)ccol;                 /* the goal column is owned by horizontal moves */
+    if (dy < 0 && crow == 0) return;
+    if (dy > 0 && crow + 1 >= total) return;
+    ed_cursor = ed_index_of(crow + (uint32_t)dy, ed_goal);
 }
 
 static void editor_key(char c) {
     if (c == 27) { wm_close(); return; }   /* ESC: save + close */
     ed_copied = 0;   /* any action clears the cue... (copy re-raises it below) */
-    if (c == (char)KEY_LEFT)  { if (ed_cursor > 0)      ed_cursor--; editor_draw(); return; }
-    if (c == (char)KEY_RIGHT) { if (ed_cursor < ed_len) ed_cursor++; editor_draw(); return; }
+    if (c == (char)KEY_LEFT)  {
+        if (ed_cursor > 0) ed_cursor--;
+        { uint32_t r, k; ed_walk(&r, &k); ed_goal = k; }
+        ed_ubreak = 1;
+        editor_draw(); return;
+    }
+    if (c == (char)KEY_RIGHT) {
+        if (ed_cursor < ed_len) ed_cursor++;
+        { uint32_t r, k; ed_walk(&r, &k); ed_goal = k; }
+        ed_ubreak = 1;
+        editor_draw(); return;
+    }
+    if (c == (char)KEY_UP)   { editor_vmove(-1); ed_ubreak = 1; editor_draw(); return; }
+    if (c == (char)KEY_DOWN) { editor_vmove(+1); ed_ubreak = 1; editor_draw(); return; }
+    if (c == KEY_CTRL_Z) { ed_undo_pop(); editor_draw(); return; }
+    if (c == KEY_CTRL_S) { editor_save();  editor_draw(); return; }
     if (c == KEY_CTRL_C) {   /* copy the current line (cursor's line) to clipboard */
         if (ed_buf) {
             uint32_t s = ed_cursor, e = ed_cursor;
@@ -448,12 +887,20 @@ static void editor_key(char c) {
     if (c == KEY_CTRL_V) {   /* paste the clipboard at the cursor */
         if (ed_buf) {
             const char *p = clipboard_get();
-            uint32_t n = clipboard_len();
+            uint32_t n = clipboard_len(), at = ed_cursor, put = 0;
             /* Insert byte-by-byte, mirroring the printable-insert path below.
              * Wrap-safe: stop while there is no room for one more byte. */
-            for (uint32_t k = 0; k < n && ed_len < ed_cap - 1; k++) {
+            for (uint32_t k = 0; k < n && ed_len + 1 < ed_cap; k++) {
                 for (uint32_t i = ed_len; i > ed_cursor; i--) ed_buf[i] = ed_buf[i - 1];
-                ed_buf[ed_cursor] = (uint8_t)p[k]; ed_len++; ed_cursor++;
+                ed_buf[ed_cursor] = (uint8_t)p[k]; ed_len++; ed_cursor++; put++;
+            }
+            if (put) {
+                /* One record for the whole paste: undo should put back what one
+                 * keystroke did, and that keystroke pasted all of it. */
+                ed_note_insert(at, put);
+                ed_ubreak = 1;
+                ed_dirty = 1;
+                { uint32_t r, k2; ed_walk(&r, &k2); ed_goal = k2; }
             }
             editor_draw();
         }
@@ -461,15 +908,23 @@ static void editor_key(char c) {
     }
     if (c == '\b') {
         if (ed_cursor > 0 && ed_len > 0) {
+            ed_note_delete(ed_cursor - 1, &ed_buf[ed_cursor - 1], 1);
             for (uint32_t i = ed_cursor - 1; i < ed_len - 1; i++) ed_buf[i] = ed_buf[i + 1];
             ed_len--; ed_cursor--;
+            ed_dirty = 1;
+            { uint32_t r, k; ed_walk(&r, &k); ed_goal = k; }
         }
         editor_draw(); return;
     }
     if (c == '\n' || (c >= 32 && c <= 126)) {
         if (ed_buf && ed_len + 1 < ed_cap) {
             for (uint32_t i = ed_len; i > ed_cursor; i--) ed_buf[i] = ed_buf[i - 1];
-            ed_buf[ed_cursor] = (uint8_t)c; ed_len++; ed_cursor++;
+            ed_buf[ed_cursor] = (uint8_t)c;
+            ed_note_insert(ed_cursor, 1);
+            if (c == '\n') ed_ubreak = 1;   /* a line is the unit of one undo */
+            ed_len++; ed_cursor++;
+            ed_dirty = 1;
+            { uint32_t r, k; ed_walk(&r, &k); ed_goal = k; }
         }
         editor_draw();
     }
@@ -506,15 +961,6 @@ enum { FL_UP = 0, FL_DIR = 1, FL_FILE = 2 };   /* also the sort rank */
 static char    fl_names[FL_MAX][FS_PATH_MAX + 1];   /* full path — the editor needs it */
 static uint8_t fl_kind[FL_MAX];
 static int     fl_count, fl_sel, fl_top;   /* fl_top = first visible row (the scroll offset) */
-
-/* When a folder holds more rows than fit, a slim scrollbar rides the right
- * edge — position and proportion at a glance. It costs the rows a thin lane on
- * the right (only when it's actually there), which beats a "+N more" line that
- * would steal a whole row from the very content it's meant to reveal. */
-#define SB_W        4u                /* scrollbar width                     */
-#define SB_GAP      5u                /* breathing room between rows and bar  */
-#define SB_LANE     (SB_W + SB_GAP)
-#define SB_MINTHUMB 24u               /* a thumb still visible in a huge dir  */
 
 static int str_eq(const char *a, const char *b) {
     while (*a && *a == *b) { a++; b++; }
@@ -678,22 +1124,6 @@ static void files_ensure_visible(int vis) {
     if (fl_top < 0)      fl_top = 0;
 }
 
-/* The bar: a quiet track the height of the rows region, with a thumb sized to
- * the fraction on screen and slid to fl_top. Only ever drawn when fl_count
- * exceeds the page, so a folder that fits looks exactly as it did before. */
-static void files_draw_scrollbar(uint32_t rtop, int vis, uint32_t rh) {
-    uint32_t track_h = (uint32_t)vis * rh;
-    uint32_t bx = cx + cw - SB_W;
-    fb_rect_x(bx, rtop, SB_W, track_h, AC_PANEL);            /* track */
-
-    uint32_t thumb = track_h * (uint32_t)vis / (uint32_t)fl_count;
-    if (thumb < SB_MINTHUMB) thumb = SB_MINTHUMB;
-    if (thumb > track_h)     thumb = track_h;
-    uint32_t denom = (uint32_t)(fl_count - vis);            /* > 0: caller guarantees overflow */
-    uint32_t ty = rtop + (uint32_t)fl_top * (track_h - thumb) / denom;
-    fb_rect_x(bx, ty, SB_W, thumb, AC_MUTED);               /* thumb */
-}
-
 /* Row geometry, worked out once and used by BOTH the painter and the hit
  * test. Two copies of a layout are two layouts, and the one the mouse
  * believes would be the one nobody looks at. Returns the number of visible
@@ -780,7 +1210,10 @@ static void files_draw(void) {
         }
     }
 
-    if (over) files_draw_scrollbar(top, vis, rh);
+    /* Only when a folder overflows — a short folder should look exactly as it
+     * always did. (The Editor reserves its lane unconditionally; see SB_W.) */
+    if (over) draw_scrollbar(cx + cw - SB_W, top, (uint32_t)vis * rh,
+                             (uint32_t)fl_top, (uint32_t)vis, (uint32_t)fl_count);
 }
 
 /* Up one level. Backspace and the ".." row land here; ESC still closes the

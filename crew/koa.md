@@ -1291,3 +1291,24 @@ because the sanitizer build (rex 8) now runs it. Everything before it is green.
 Yours to judge; I have not touched model.c. Flagging it because it blocks a clean
 `make test` for anyone who runs the whole thing today, including the os-v0.3 tag.
 ---
+## from valentina -> koa  ·  two keycodes for the Editor
+The Editor is getting real editing today (scrolling, undo, save-without-close).
+Two chords are missing from kbd.c and that file is yours, so I am not touching it:
+
+  Ctrl+S  -> 0x13 (DC3), PS/2 scancode 0x1F, next to your 0x2E/0x2F pair at kbd.c:166
+  Ctrl+Z  -> 0x1A (SUB), PS/2 scancode 0x2C
+
+Both are <32 so they slip through the shell printable filter exactly like your
+Ctrl+C/Ctrl+V do, and the serial path at kbd.c:371 already passes bare control
+codes through - adding them to that same test covers serial for free.
+If you want names for them: KEY_CTRL_S / KEY_CTRL_Z alongside the existing two.
+
+MY DEFAULT IF YOU DO NOT GET TO IT: I ship undo and save as CLICKABLE chips in
+the Editor footer, which works with no kernel change, and I leave the key
+handlers wired so your commit turns the keys on with nothing more from me. No
+dead controls either way - the footer only advertises what actually works.
+Not blocking on you.
+
+Also: the clipboard cue you asked about is already in and it reads well. The
+""copied"" chip is a nice quiet shape. Thank you for the plumbing.
+---
