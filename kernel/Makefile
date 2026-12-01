@@ -258,6 +258,35 @@ kernel-mb2: src/hello_elf.h src/rogue_elf.h src/iodemo_elf.h \
 	$(CC) $(MB2_CFLAGS) -c src/snake.c -o $(BUILD_DIR)/snake.o
 	$(CC) $(MB2_CFLAGS) -c src/heap.c -o $(BUILD_DIR)/heap.o
 	$(CC) $(MB2_CFLAGS) -c src/pmm.c -o $(BUILD_DIR)/pmm.o
+	# ─── the pmm lock gate ───
+	#
+	# pmm_alloc/pmm_free had no lock, and task.c reaps dead processes from the
+	# TIMER ISR: reap_done -> vmspace_destroy -> a dozen pmm_free calls, while
+	# the exec path in shell.c is inside pmm_alloc with interrupts on. The
+	# timer landing between a bit_get and its bit_set hands the same frame to
+	# two owners, and the corruption shows up somewhere else entirely, later,
+	# at whatever rate the timing happens to line up. On one CPU `cli` IS the
+	# lock, so the fix is irq_save/irq_restore exactly like kmalloc's.
+	#
+	# A COMMENT CANNOT BE GATED, so this reads the generated code instead: the
+	# four public entry points must each contain a cli and a popf. It is the
+	# same idea as the no-SSE gate on the user programs above, and it fails
+	# for the one reason that matters - somebody deleting the lock, or an
+	# inlining change that moves the critical section out from under it.
+	#
+	# Watched to fail, recorded here: building pmm.c with the irq_save/
+	# irq_restore pair removed from all four wrappers makes this print
+	# "FAIL: pmm_alloc has no cli" and stop the build.
+	@[ -n "$(OBJDUMP)" ] || { echo "FAIL: pmm lock gate cannot run - no objdump"; exit 1; }
+	@for fn in pmm_alloc pmm_free pmm_alloc_contig pmm_free_contig; do \
+	    body=$$($(OBJDUMP) -d $(BUILD_DIR)/pmm.o \
+	            | awk -v f="<$$fn>:" 'index($$0,f){on=1;next} /^[0-9a-f]+ </{on=0} on'); \
+	    echo "$$body" | grep -q 'cli' \
+	        || { echo "FAIL: $$fn has no cli - the pmm lock is gone, and the timer ISR frees frames"; exit 1; }; \
+	    echo "$$body" | grep -q 'popf' \
+	        || { echo "FAIL: $$fn has a cli and no popf - it leaves interrupts off"; exit 1; }; \
+	done
+	@echo "pmm lock gate OK: alloc, free, alloc_contig and free_contig all mask interrupts"
 	$(CC) $(MB2_CFLAGS) -c src/vmspace.c -o $(BUILD_DIR)/vmspace.o
 	$(CC) $(MB2_CFLAGS) -c src/fs.c -o $(BUILD_DIR)/fs.o
 	$(CC) $(MB2_CFLAGS) -c src/learn.c -o $(BUILD_DIR)/learn.o

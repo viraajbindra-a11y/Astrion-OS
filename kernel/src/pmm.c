@@ -9,6 +9,30 @@
  *
  * The whole arena is inside the boot identity map, so a frame's physical
  * address is a usable kernel pointer: we zero every frame on the way out.
+ *
+ * CONCURRENCY. Same shape as heap.c, and for the same reason: the bitmap and
+ * nfree are shared mutable state, the machine is single-CPU, so the only
+ * concurrency is an interrupt — and `cli` IS the lock.
+ *
+ * This allocator had none, and the missing lock was reachable. task.c's
+ * reap_done() calls vmspace_destroy(), which calls pmm_free() about a dozen
+ * times to give a dead process's page tables back. reap_done() runs inside
+ * schedule(), and schedule() is entered from the TIMER ISR by way of
+ * task_preempt(). Meanwhile the exec path in shell.c calls pmm_alloc() with
+ * interrupts on. So the timer could land between pmm_alloc's bit_get and its
+ * bit_set and run a whole tree of pmm_free()s underneath it; the allocation
+ * then wrote a stale byte back over the bitmap and handed out a frame that
+ * reap had just returned to the free pool. Two owners, one frame, and the
+ * symptom is memory corruption somewhere else entirely, minutes later,
+ * reproducible about as often as the timing lines up.
+ *
+ * ZEROING HAPPENS OUTSIDE THE LOCK, and that is deliberate rather than sloppy.
+ * Once a frame's bit is set it belongs to this caller and no other path can
+ * see it, so there is nothing left to protect — and pmm_alloc_contig() zeroes
+ * whole RUNS, tens of MiB for the model's KV cache. Several million stores
+ * with interrupts disabled would stall the timer long enough to lose ticks,
+ * which would make pit_elapsed_ms() lie and every network timeout with it.
+ * The locked region is the bitmap and nothing else.
  */
 #include <stdint.h>
 #include "pmm.h"
@@ -49,6 +73,20 @@ static uint64_t  nframes;      /* frames spanned by the bitmap            */
 static uint64_t  nfree;        /* currently free                          */
 static uint8_t  *bitmap;       /* nframes bits, kmalloc'd (lives in heap)  */
 static uint64_t  hint;         /* rotating search start                    */
+
+/* Save/restore rather than bare cli/sti, so it NESTS: pmm_free_contig holds
+ * the lock across its loop and each pmm_free inside it must not turn
+ * interrupts back on halfway through, and reap_done already arrives here with
+ * IF=0. Identical to heap.c's — two copies of four lines beats a header that
+ * exists only to hold them. */
+static inline uint64_t irq_save(void) {
+    uint64_t f;
+    __asm__ volatile("pushfq; pop %0; cli" : "=r"(f) :: "memory");
+    return f;
+}
+static inline void irq_restore(uint64_t f) {
+    __asm__ volatile("push %0; popfq" :: "r"(f) : "memory", "cc");
+}
 
 static int  bit_get(uint64_t i) { return (bitmap[i >> 3] >> (i & 7)) & 1; }
 static void bit_set(uint64_t i) { bitmap[i >> 3] |=  (uint8_t)(1u << (i & 7)); }
@@ -133,7 +171,12 @@ void pmm_init(void) {
     serial_puts_x(" MiB usable)\n");
 }
 
-uint64_t pmm_alloc(void) {
+/* ── the cores. Every one of these ASSUMES THE LOCK IS HELD. ──
+ * Same split as heap.c's heap_alloc / heap_block_free: the cores do the work,
+ * the public functions below own the lock. Nothing here zeroes a frame — see
+ * the header comment on why that is the caller's job, outside the lock. */
+
+static uint64_t alloc_locked(void) {
     if (nfree == 0 || nframes == 0 || !bitmap) return 0;
     for (uint64_t scan = 0; scan < nframes; scan++) {
         uint64_t i = hint + scan;
@@ -142,15 +185,13 @@ uint64_t pmm_alloc(void) {
             bit_set(i);
             nfree--;
             hint = (i + 1 >= nframes) ? 0 : i + 1;
-            uint64_t phys = arena_base + i * PMM_FRAME_SIZE;
-            zero_frame(phys);
-            return phys;
+            return arena_base + i * PMM_FRAME_SIZE;
         }
     }
     return 0;
 }
 
-void pmm_free(uint64_t phys) {
+static void free_locked(uint64_t phys) {
     if (!bitmap) return;
     if (phys < arena_base || phys >= arena_top) return;   /* not ours     */
     if (phys & (PMM_FRAME_SIZE - 1)) return;              /* not a frame  */
@@ -159,6 +200,24 @@ void pmm_free(uint64_t phys) {
     if (!bit_get(f)) return;                              /* double free  */
     bit_clr(f);
     nfree++;
+}
+
+/* ── public, interrupt-safe wrappers ── */
+
+uint64_t pmm_alloc(void) {
+    uint64_t fl = irq_save();
+    uint64_t phys = alloc_locked();
+    irq_restore(fl);
+    /* The bit is set, so this frame is ours alone and no other path can reach
+     * it. Zero it with interrupts back on. */
+    if (phys) zero_frame(phys);
+    return phys;
+}
+
+void pmm_free(uint64_t phys) {
+    uint64_t fl = irq_save();
+    free_locked(phys);
+    irq_restore(fl);
 }
 
 /* Allocate a RUN of `n` physically contiguous frames, returning the base
@@ -173,31 +232,52 @@ void pmm_free(uint64_t phys) {
  * scan for `n` consecutive clear bits — the bitmap is small and this runs a
  * handful of times at boot, so a plain scan is the right amount of machinery. */
 uint64_t pmm_alloc_contig(uint64_t n) {
-    if (n == 0 || nframes == 0 || !bitmap) return 0;
-    if (n > nfree) return 0;                  /* cheap reject before scanning  */
+    uint64_t fl = irq_save();
+    uint64_t phys = 0;
 
-    uint64_t run = 0;
-    for (uint64_t i = 0; i < nframes; i++) {
-        if (bit_get(i)) { run = 0; continue; }
-        if (++run < n) continue;
-        uint64_t start = i + 1 - n;            /* frames [start..i] all free    */
-        for (uint64_t f = start; f <= i; f++) bit_set(f);
-        nfree -= n;
-        hint = (i + 1 >= nframes) ? 0 : i + 1; /* like pmm_alloc: rotate past it */
-        uint64_t phys = arena_base + start * PMM_FRAME_SIZE;
-        for (uint64_t f = 0; f < n; f++) zero_frame(phys + f * PMM_FRAME_SIZE);
-        return phys;
+    if (n != 0 && nframes != 0 && bitmap && n <= nfree) {
+        uint64_t run = 0;
+        for (uint64_t i = 0; i < nframes; i++) {
+            if (bit_get(i)) { run = 0; continue; }
+            if (++run < n) continue;
+            uint64_t start = i + 1 - n;        /* frames [start..i] all free    */
+            for (uint64_t f = start; f <= i; f++) bit_set(f);
+            nfree -= n;
+            hint = (i + 1 >= nframes) ? 0 : i + 1; /* like alloc: rotate past it */
+            phys = arena_base + start * PMM_FRAME_SIZE;
+            break;
+        }
     }
-    return 0;
+    irq_restore(fl);
+
+    /* Outside the lock, and here it really matters: the KV cache is tens of
+     * MiB, so this is millions of stores. Doing them with interrupts off
+     * would drop timer ticks and make pit_elapsed_ms() lose real time. The
+     * bits are already set, so the run is ours and nothing else can see it. */
+    if (phys)
+        for (uint64_t f = 0; f < n; f++) zero_frame(phys + f * PMM_FRAME_SIZE);
+    return phys;
 }
 
-/* Free a run pmm_alloc_contig returned. Per-frame pmm_free reuses its own
+/* Free a run pmm_alloc_contig returned. The per-frame core reuses its own
  * range / alignment / double-free guards, so a bad base or count cannot corrupt
- * the bitmap — the frames that are not really ours are simply ignored. */
+ * the bitmap — the frames that are not really ours are simply ignored.
+ *
+ * ONE lock for the whole run rather than one per frame: a reader that caught
+ * the middle of a 10,000-frame release would see a half-freed cache, and the
+ * cheap re-acquire per frame buys nothing. free_locked is the core, so this
+ * does not nest needlessly either. */
 void pmm_free_contig(uint64_t phys, uint64_t n) {
-    for (uint64_t f = 0; f < n; f++) pmm_free(phys + f * PMM_FRAME_SIZE);
+    uint64_t fl = irq_save();
+    for (uint64_t f = 0; f < n; f++) free_locked(phys + f * PMM_FRAME_SIZE);
+    irq_restore(fl);
 }
 
+/* Unlocked on purpose. Each is one naturally-aligned 64-bit load, which cannot
+ * tear on x86-64, so a caller gets either the value before an allocation or
+ * the value after it. Both are true answers to "how much is free", and these
+ * only feed a status line. Taking the lock would cost the same race in a
+ * different place: the number is stale the instant it is returned. */
 uint64_t pmm_frames_total(void) { return nframes; }
 uint64_t pmm_frames_free(void)  { return nfree; }
 uint64_t pmm_arena_base(void)   { return arena_base; }
