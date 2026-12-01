@@ -60,8 +60,8 @@ kernels is the entire distribution plan.
 
 ## The ten-line checklist
 
-- [ ] `os-v0.3` tag pushed; release-os.yml green; release marked Latest — founder
-- [ ] `releases/latest` resolves to `astrion.iso`, not an Electron build — founder (rex confirms with a fresh download)
+- [x] `os-v0.3` tag pushed; release-os.yml green; release marked Latest — **done 2026-10-14.** Fired twice: the first run failed on a LeakSanitizer finding and published nothing, which is the gate working. The second passed all 14 tests and shipped.
+- [x] `releases/latest` resolves to `astrion.iso`, not an Electron build — **done 2026-10-14**, confirmed against the GitHub API
       *(workflow ready since Aug 5, has still never fired. This is the one item that has blocked the other nine for two months.)*
 - [ ] rex boots the *released* `astrion.iso` (not a CI artifact) in QEMU and runs `docs/try-astrion.md` top to bottom — rex
 - [ ] rex boots the released ISO in VirtualBox once, so the doc's "unconfirmed" line can be deleted or kept honestly — rex
@@ -70,7 +70,7 @@ kernels is the entire distribution plan.
 - [x] GitHub repo description + topics say "from-scratch kernel, AI inside the kernel", not Linux/GTK3 — **done 2026-09-13**
 - [ ] Show HN draft + r/osdev draft written, QEMU one-liner first, no claim the ISO cannot reproduce — mira, rex reads both before posting
 - [ ] Every claim in README, try-astrion.md and the release body re-checked against the released ISO — rex
-- [ ] Post both on Oct 14 — founder
+- [ ] Post both — founder. **NOT DONE. This is why the ISO has 0 downloads 46 days later.** The drafts were never written either, so there is nothing to send.
 
 ## What is NOT in this launch, said plainly
 
