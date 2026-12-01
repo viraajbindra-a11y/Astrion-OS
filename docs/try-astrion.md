@@ -112,13 +112,13 @@ set the accent to teal
 ```
 
 Each of those is answered or done by kernel code reading the kernel's own
-structures — there is nothing behind it. `set the accent to teal` recolours the
-whole desktop while you watch.
+structures — there is nothing behind it. `set the accent to teal` repaints every accent
+on screen while you watch — the blue outlines, the prompt, the dock highlight.
 
 **Then teach it something.** Ask for something it does not understand:
 
 ```
-gimme my files
+filez plz
 ```
 
 It will say so. Now say it a way it *does* understand:
@@ -128,7 +128,18 @@ show me the files
 ```
 
 It answers, and tells you it learned. Now ask the first way again — it works.
-That lesson is written to disk and survives a reboot.
+
+That lesson is written to disk — but only if there IS a disk. The QEMU line at
+the top of this page has no drive attached, so `sync` will tell you so and
+nothing survives the window closing. To see persistence, boot with one:
+
+```
+qemu-img create -f raw astrion.disk 8M
+qemu-system-x86_64 -cdrom astrion.iso -m 512 -hda astrion.disk
+```
+
+Type `sync` in the Terminal, close the window, boot again with the same
+command. Your files and your lesson are both still there.
 
 **Or stay in the Terminal.** `help` lists everything. `ls`, `cat readme.txt`,
 `edit notes.txt`, `snake`, `ps`, `mem`, `uptime`, `exec hello.elf` all do what

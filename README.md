@@ -6,7 +6,7 @@
 qemu-system-x86_64 -cdrom astrion.iso -m 512
 ```
 
-**[Download `astrion.iso`](https://github.com/viraajbindra-a11y/Astrion-OS/releases/latest)** (~30 MB) → boots to a desktop in a couple of seconds. Nothing to install, no disk needed, close the window when you're bored. Longer instructions, including VirtualBox and UTM: **[docs/try-astrion.md](docs/try-astrion.md)**.
+**[Download `astrion.iso`](https://github.com/viraajbindra-a11y/Astrion-OS/releases/latest)** (13 MB) → boots to a desktop in a couple of seconds. Nothing to install, no disk needed, close the window when you're bored. Longer instructions, including VirtualBox and UTM: **[docs/try-astrion.md](docs/try-astrion.md)**.
 
 Thirty seconds in, type this in the Terminal:
 
@@ -14,7 +14,7 @@ Thirty seconds in, type this in the Terminal:
 exec rogue.elf
 ```
 
-![rogue.elf is a ring-3 program in the image whose only job is to write to kernel memory. The CPU kills it. The shell keeps its prompt.](tasks/demo-2026-07-17/frames/3_rogue_killed.png)
+![rogue.elf is a ring-3 program in the image whose only job is to write to kernel memory. The CPU kills it. The shell keeps its prompt.](docs/rogue-killed-os-v0.3.png)
 
 That's a ring-3 program shipped in the image whose entire job is to scribble on
 kernel memory. The CPU kills it and the shell survives. It's the fastest way to
